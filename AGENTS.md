@@ -187,16 +187,45 @@ Fetch       beak results <id> --json   # JSON of downloaded result paths
 Projects    beak project init <name> (--uniprot <id> | --sequence <fa>) --json
             beak project list --json   # array of project summaries
             beak project status <name> --json   # target + per-layer state + sizes
+            beak project history <name> --json  # every run + its parameters
+            # history also takes: --set N  --action A  -n N  --full
 
 Avoid       beak ui, --watch, --follow, beak config init   # interactive / never-return
 ```
+
+## Run history
+
+Every operation that touches a project appends a `[[run]]` to
+`~/.beak/projects/<name>/history.toml`, recording the action, the tool and its
+version, the full parameter set, the database, and the input/output files. Both
+remote jobs and local ones (filter, dedupe, rename) are covered.
+
+This is the place to look up how an artefact was produced. The manifest keeps a
+`job_id` per layer, but `~/.beak/jobs.json` — the only other copy of a job's
+parameters — is deleted when remote scratch is cleaned up after a successful
+pull, which leaves those pointers dangling. History is written before that
+cleanup runs, so it survives.
+
+```bash
+beak project history Em_PafA --json                      # every run
+beak project history Em_PafA --action homologs.search    # one action
+beak project history Em_PafA --action homologs.          # trailing dot = prefix
+beak project history Em_PafA --set Extensive --full      # one set, expanded
+```
+
+Actions are dotted verbs: `project.init`, `homologs.search`, `homologs.align`,
+`homologs.filter`, `homologs.dedupe`, `homologs.rename`, `homologs.delete`,
+`taxonomy.lca`, `embeddings.compute`. The file is append-only and additive —
+nothing reads it to reconstruct project state, so it is safe to parse and safe
+to ignore. Projects created before this landed have no history and cannot get
+one retroactively; runs are recorded from the next operation onward.
 
 ## Offline vs. remote
 
 Only search, taxonomy, alignment, embeddings, and HMMER need the remote. Project
 management, structure feature extraction, conservation, comparative analysis,
-and export all run locally with no SSH. An agent doing purely local analysis
-does not need `beak config` / `beak doctor` to succeed.
+run history, and export all run locally with no SSH. An agent doing purely local
+analysis does not need `beak config` / `beak doctor` to succeed.
 
 ## Exit codes
 

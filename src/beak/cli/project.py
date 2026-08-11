@@ -191,6 +191,226 @@ def project_status(ctx, name, json_local):
     console.print(f"\n[dim]Total on disk: {_human_size(proj.disk_usage())}[/dim]\n")
 
 
+@project.command('history')
+@click.argument('name')
+@click.option('--set', 'set_name', default=None,
+              help='Only runs against this homolog set.')
+@click.option('--action', default=None,
+              help='Only runs with this action (e.g. homologs.search). '
+                   'A trailing dot matches a prefix: --action homologs.')
+@click.option('-n', '--limit', default=0, type=int,
+              help='Show only the last N runs (default: all).')
+@click.option('--full', is_flag=True,
+              help='Expand every parameter instead of a one-line summary.')
+@click.option('--json', 'json_local', is_flag=True,
+              help='Emit the runs as a JSON array on stdout.')
+@click.pass_context
+def project_history(ctx, name, set_name, action, limit, full, json_local):
+    """Show what was run against a project, and with what settings.
+
+    Reads `history.toml`, the append-only record written alongside the
+    manifest. Unlike the manifest's `job_id` pointers, these entries
+    survive remote scratch cleanup, so the parameters that produced an
+    artefact stay readable after the job directory is gone.
+    """
+    from rich.table import Table
+    from ..project import BeakProject, BeakProjectError
+    from .theme import get_console, BEAK_BLUE
+    from ._common import json_mode, emit_json
+
+    try:
+        proj = BeakProject.load(name)
+    except BeakProjectError as e:
+        raise click.ClickException(str(e))
+
+    runs = proj.runs()
+    if set_name:
+        runs = [r for r in runs if r.get('set') == set_name]
+    if action:
+        runs = ([r for r in runs if str(r.get('action', '')).startswith(action)]
+                if action.endswith('.')
+                else [r for r in runs if r.get('action') == action])
+    if limit and limit > 0:
+        runs = runs[-limit:]
+
+    if json_mode(ctx, json_local):
+        emit_json([_jsonable(r) for r in runs])
+        return
+
+    console = get_console()
+
+    if not runs:
+        console.print(f"\n[dim]No runs recorded for '{proj.name}'.[/dim]")
+        if not proj.history_path.exists():
+            # Projects created before history.toml existed have no
+            # record and can't get one retroactively — say so rather
+            # than implying nothing ever ran.
+            console.print(
+                "[dim]This project predates history tracking; runs are "
+                "recorded from the next operation onward.[/dim]\n"
+            )
+        else:
+            console.print("[dim]Try widening --set / --action.[/dim]\n")
+        return
+
+    console.print(f"\n[brand]History: {proj.name}[/brand]")
+    console.print(f"[dim]{proj.history_path}[/dim]\n")
+
+    if full:
+        for run in runs:
+            _print_run_detail(console, run)
+        return
+
+    # Six columns don't fit an 80-column terminal. Drop the tool
+    # instead of letting Rich shave every column — the tool is always
+    # in --full and in the file, whereas a truncated action or set
+    # name leaves the row unidentifiable.
+    show_tool = console.width >= 100
+
+    rows = []
+    for run in runs:
+        tool = run.get('tool') or '-'
+        if run.get('tool_version'):
+            tool = f"{tool} {run['tool_version']}"
+        cells = [
+            str(run.get('id', '-')),
+            _format_dt_short(run.get('finished_at')),
+            str(run.get('action', '?')),
+        ]
+        if show_tool:
+            cells.append(tool)
+        cells.append(run.get('set') or '')
+        rows.append((cells, run.get('status', 'completed'), run))
+
+    # Rich shrinks *every* flexible column proportionally once the
+    # table exceeds the terminal width, which turns "homologs.search"
+    # into "homologs.s…" in every row. Size the settings digest to the
+    # space actually left over instead, so the identifying columns are
+    # never the ones that give.
+    n_fixed = len(rows[0][0])
+    fixed = [max(len(cells[i]) for cells, _, _ in rows) for i in range(n_fixed)]
+    # 2 cells of padding per column, plus one border rule per column
+    # boundary and the two outer edges.
+    budget = console.width - sum(fixed) - (n_fixed + 1) * 2 - (n_fixed + 2)
+    budget = max(16, min(budget, 80))
+
+    table = Table(border_style=BEAK_BLUE)
+    table.add_column("Run", style="dim", no_wrap=True)
+    table.add_column("When", style="dim", no_wrap=True)
+    table.add_column("Action", style="bold", no_wrap=True)
+    if show_tool:
+        table.add_column("Tool", no_wrap=True)
+    table.add_column("Set", no_wrap=True)
+    table.add_column("Settings", overflow="ellipsis", no_wrap=True)
+
+    for cells, status, run in rows:
+        cells = list(cells)
+        if status != 'completed':
+            cells[2] = f"[red]{cells[2]}[/red]"
+        cells[-1] = cells[-1] or '[dim]--[/dim]'
+        table.add_row(*cells, _summarize_params(run, budget) or '[dim]--[/dim]')
+
+    console.print(table)
+    console.print(f"\n[dim]{len(runs)} run(s). "
+                  f"Use --full for complete parameters.[/dim]\n")
+
+
+def _summarize_params(run: dict, width: int) -> str:
+    """One-line `k=v` digest of a run's params, for the compact table.
+
+    Truncated to `width`: a single absolute path would otherwise take
+    the column over a dozen wrapped lines and bury the runs on either
+    side. `--full` is the complete view.
+    """
+    params = run.get('params') or {}
+    parts = []
+    db = (run.get('database') or {}).get('name')
+    if db:
+        parts.append(f"db={db}")
+    for key, value in params.items():
+        text = str(value)
+        if len(text) > 18:
+            text = text[:17] + '…'
+        parts.append(f"{key}={text}")
+
+    summary = ' '.join(parts)
+    return summary if len(summary) <= width else summary[:width - 1] + '…'
+
+
+def _print_run_detail(console, run: dict) -> None:
+    """Full expansion of one run, for `--full`."""
+    from .theme import BEAK_BLUE
+
+    header = f"{run.get('id', '?')}  {run.get('action', '?')}"
+    console.print(f"[bold][{BEAK_BLUE}]{header}[/{BEAK_BLUE}][/bold]")
+
+    for label, key in (('status', 'status'), ('set', 'set'),
+                       ('model', 'model'), ('tool', 'tool'),
+                       ('version', 'tool_version'), ('host', 'host'),
+                       ('job', 'job_id'), ('beak', 'beak_version')):
+        if run.get(key):
+            console.print(f"  {label:10s} {run[key]}")
+    for label, key in (('started', 'started_at'), ('finished', 'finished_at')):
+        if run.get(key):
+            console.print(f"  {label:10s} {_format_dt_full(run[key])}")
+
+    for section in ('database', 'params'):
+        values = run.get(section) or {}
+        if values:
+            console.print(f"  [bold]{section}[/bold]")
+            for k, v in values.items():
+                console.print(f"    {k:20s} {v}")
+
+    for section in ('inputs', 'outputs'):
+        entries = run.get(section) or []
+        if entries:
+            console.print(f"  [bold]{section}[/bold]")
+            for entry in entries:
+                detail = []
+                if entry.get('n_records') is not None:
+                    detail.append(f"{entry['n_records']:,} records")
+                if entry.get('bytes') is not None:
+                    detail.append(_human_size(entry['bytes']))
+                suffix = f"  [dim]({', '.join(detail)})[/dim]" if detail else ""
+                console.print(f"    {entry.get('path', '?')}{suffix}")
+
+    if run.get('note'):
+        console.print(f"  [dim]{run['note']}[/dim]")
+    console.print()
+
+
+def _jsonable(run: dict) -> dict:
+    """Datetimes -> ISO strings so a run survives `json.dumps`."""
+    out = {}
+    for k, v in run.items():
+        if isinstance(v, datetime):
+            out[k] = v.isoformat()
+        else:
+            out[k] = v
+    return out
+
+
+def _format_dt_short(value) -> str:
+    """Date + time to the minute — runs on the same day are common."""
+    if value is None:
+        return '-'
+    if isinstance(value, datetime):
+        return value.strftime('%Y-%m-%d %H:%M')
+    try:
+        return datetime.fromisoformat(str(value)).strftime('%Y-%m-%d %H:%M')
+    except (ValueError, TypeError):
+        return str(value)
+
+
+def _format_dt_full(value) -> str:
+    if isinstance(value, datetime):
+        return value.strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        return datetime.fromisoformat(str(value)).strftime('%Y-%m-%d %H:%M:%S')
+    except (ValueError, TypeError):
+        return str(value)
+
+
 def _project_summary(proj) -> dict:
     """One project's JSON summary for `project list --json`."""
     m = proj.manifest()
