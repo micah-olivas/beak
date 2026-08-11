@@ -14,11 +14,7 @@ A Python toolkit for interpreting protein perturbation experiments in the contex
 
 ## Overview
 
-BEAK assembles a target-centric view of one protein: biochemical measurements (activity, stability, binding) joined to conservation, taxonomy, growth temperature, and structural features (pLDDT, secondary structure, burial, contacts) at every residue, keyed on target-sequence position. The result is a single table for filtering, joining, and plotting.
-
-The expensive parts (MMseqs2 searches, Clustal Omega alignments, HMMER scans, ESM embeddings) run remotely over SSH. BEAK submits those jobs, tracks them locally, and pulls results back into the interpretation layer. That remote compute is infrastructure; the product is the joined data at a single protein's residues.
-
-Those steps run through one canonical path. Each uses a fixed tool and a small set of named, benchmarked presets rather than hand-tuned flags, so analyses come out standardized, reproducible, and comparable by default. The parameters that produced each layer are recorded in the project manifest. See [Standardization and reproducibility](#standardization-and-reproducibility).
+BEAK aligns experimental measurements of proteins to underlying sequence features, allowing joint comparisons against structural, evolutionary, and environmental information.
 
 ## Standardization and reproducibility
 
