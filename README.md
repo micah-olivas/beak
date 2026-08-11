@@ -18,9 +18,9 @@ BEAK aligns experimental measurements of proteins to underlying sequence feature
 
 ## Standardization and reproducibility
 
-Each step of a homology workflow runs through one path, with a fixed tool and named presets rather than hand-tuned flags.
+The tools of a homology workflow are invoked through one interface and run on a shared remote server, so neither the parameters nor the execution environment varies between users or between runs.
 
-- **One tool per step.** Search uses MMseqs2, domain scans use HMMER, and embeddings use ESM. Alignment accepts Clustal Omega, MAFFT, or MUSCLE, and defaults to Clustal Omega.
+- **Standardized, offloaded tool use.** Search (MMseqs2), alignment (Clustal Omega, MAFFT, or MUSCLE), domain scans (HMMER), and embeddings (ESM) are submitted through the same job interface and execute on the remote. Users do not install, configure, or invoke these tools themselves.
 - **Named presets.** `beak search --preset {default,close,broad,twilight}` selects a fixed combination of sensitivity, E-value, coverage, and iteration count. A preset name resolves to identical parameters on every invocation. The definitions are in `remote/search.py`; three of the four carry a ROC1 estimate from Kallenborn et al. 2025 (SCOPe).
 - **Single config.** Host, user, key, remote job dir, thread cap, and shared Docker service are read from `~/.beak/config.toml`. A shared config file gives every user in a lab the same server and the same defaults.
 - **Manifest provenance.** `beak.project.toml` records the remote `job_id` and `last_updated` for every layer, so each derived artefact traces back to the job that produced it.
