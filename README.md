@@ -18,20 +18,18 @@ BEAK aligns experimental measurements of proteins to underlying sequence feature
 
 ## Standardization and reproducibility
 
-BEAK turns the routine, easy-to-get-wrong steps of a homology workflow into fixed, inspectable operations.
+Each step of a homology workflow runs through one path, with a fixed tool and named presets rather than hand-tuned flags.
 
-- **Fixed tool per step.** Search uses MMseqs2, alignment uses Clustal Omega, MAFFT, or MUSCLE, domain scans use HMMER, and embeddings use ESM. Each step has one canonical tool rather than a per-analysis choice.
-- **Named presets.** `beak search --preset {default,close,broad,twilight}` selects a benchmarked bundle of sensitivity, E-value, coverage, and iteration count. ROC1 estimates and literature citations are recorded in the code, so `broad` produces the same search every time.
-- **Single config.** Host, user, key, remote job dir, thread cap, and shared Docker service read from `~/.beak/config.toml`. A lab points every user at one server and every job inherits the same defaults.
-- **Manifest provenance.** `beak.project.toml` records the remote `job_id` and `last_updated` for every layer, so each derived artefact traces back to the search, alignment, or embedding that produced it.
-- **Reuse and dry-run.** `--reuse` returns an existing job when its inputs (file contents and parameters) match, instead of launching a duplicate. `--dry-run` prints the submission plan without spending compute.
+- **One tool per step.** Search uses MMseqs2, domain scans use HMMER, and embeddings use ESM. Alignment accepts Clustal Omega, MAFFT, or MUSCLE, and defaults to Clustal Omega.
+- **Named presets.** `beak search --preset {default,close,broad,twilight}` selects a fixed combination of sensitivity, E-value, coverage, and iteration count. A preset name resolves to identical parameters on every invocation. The definitions are in `remote/search.py`; three of the four carry a ROC1 estimate from Kallenborn et al. 2025 (SCOPe).
+- **Single config.** Host, user, key, remote job dir, thread cap, and shared Docker service are read from `~/.beak/config.toml`. A shared config file gives every user in a lab the same server and the same defaults.
+- **Manifest provenance.** `beak.project.toml` records the remote `job_id` and `last_updated` for every layer, so each derived artefact traces back to the job that produced it.
+- **Reuse and dry-run.** `--reuse` returns an existing job when its inputs (file contents and parameters) match, instead of launching a duplicate. `--dry-run` prints the submission plan without submitting it.
 - **Target-centric coordinates.** Every layer keys to the target's native residue numbering, so conservation, structure, and comparative scores from independently built sets line up directly.
-
-Together these make an analysis reproducible from its recorded inputs, self-documenting through the manifest, and comparable across proteins, collaborators, and time.
 
 ## Installation
 
-BEAK develops with [uv](https://docs.astral.sh/uv/), which provisions Python 3.11, manages the project venv, and installs from a committed lockfile for reproducible environments:
+Development uses [uv](https://docs.astral.sh/uv/), which installs Python 3.11, manages the project venv, and resolves dependencies from the committed `uv.lock`:
 
 ```bash
 git clone https://github.com/micah-olivas/beak.git
@@ -54,16 +52,16 @@ pip install -e ".[dev]"     # drop [dev] for a runtime-only install
 - SSH access to a remote server with bioinformatics tools installed (for remote steps only; analysis, import, and export work offline)
 - Core dependencies (`pandas`, `biopython`, `fabric`, `click`, `rich`, `textual`, `torch`, ...) install automatically
 
-## Remote Setup
+## Remote setup
 
-Point BEAK at your server, then verify the connection:
+Configure the remote connection, then verify it:
 
 ```bash
 beak config init     # interactive: host, user, SSH key, remote job dir → ~/.beak/config.toml
 beak doctor          # report reachable tools, databases, and disk usage on the remote
 ```
 
-BEAK auto-detects an SSH key at `~/.ssh/id_ed25519` or `~/.ssh/id_rsa`. If your lab already runs a shared BEAK server, `beak config init` + `beak doctor` is all you need.
+BEAK auto-detects an SSH key at `~/.ssh/id_ed25519` or `~/.ssh/id_rsa`. Against an existing shared BEAK server, these two commands complete the setup.
 
 Tools expected on the remote:
 
@@ -76,7 +74,7 @@ Tools expected on the remote:
 
 ### Search databases
 
-MMseqs2 searches (`beak search --db <alias>`) resolve a short alias to a database on the remote. Which of these are actually present depends on the server — `beak doctor` reports availability and disk usage, and `MMseqsSearch(...).list_databases()` lists them programmatically.
+MMseqs2 searches (`beak search --db <alias>`) resolve a short alias to a database on the remote. Which of these are present depends on the server. `beak doctor` reports availability and disk usage, and `MMseqsSearch(...).list_databases()` lists them programmatically.
 
 | Alias         | Database        | Contents                                             | Taxonomy |
 | ------------- | --------------- | ---------------------------------------------------- | -------- |
@@ -86,25 +84,25 @@ MMseqs2 searches (`beak search --db <alias>`) resolve a short alias to a databas
 | `uniprotkb`   | UniProtKB       | Full UniProt (Swiss-Prot + TrEMBL)                   | ✓        |
 | `swissprot`   | Swiss-Prot      | Reviewed, manually curated proteins                  | ✓        |
 | `trembl`      | TrEMBL          | Unreviewed, automatically annotated proteins         | ✓        |
-| `bfd`         | BFD             | Big Fantastic Database — metagenomic, remote homologs | —        |
-| `gtdb`        | GTDB            | Genome Taxonomy Database — bacterial/archaeal genomes | —        |
+| `bfd`         | BFD             | Big Fantastic Database; metagenomic, remote homologs | —        |
+| `gtdb`        | GTDB            | Genome Taxonomy Database; bacterial/archaeal genomes | —        |
 | `pdb_seqres`  | PDB seqres      | Sequences of PDB structure entries                   | —        |
 | `nt_rna`      | nt (RNA)        | NCBI nucleotide, RNA subset                          | —        |
 | `rfam`        | Rfam            | RNA family reference sequences                       | —        |
 | `rnacentral`  | RNAcentral      | Non-coding RNA sequences                             | —        |
 
-The **Taxonomy** column marks databases usable with `beak taxonomy --db <alias>` for MMseqs2 LCA assignment — only the UniProt-derived protein databases carry the taxonomy annotations LCA needs. Any alias can also be a full remote path to a database BEAK doesn't know about.
+The **Taxonomy** column marks databases usable with `beak taxonomy --db <alias>` for MMseqs2 LCA assignment. Only the UniProt-derived protein databases carry the taxonomy annotations LCA needs. Any alias can also be given as a full remote path to a database not listed here.
 
-Two optional remote setups:
+Optional remote setup, for `beak pfam`:
 
 ```bash
-beak setup pfam              # download + index Pfam-A HMM DB (~5 GB) for `beak pfam`
-beak setup pfam --system     # shared, world-readable install (needs sudo on the remote)
+beak setup pfam              # download + index the Pfam-A HMM DB (~5 GB)
+beak setup pfam --system     # shared, world-readable install (requires sudo on the remote)
 ```
 
-ESM embeddings run in a Docker container on the remote. Each user deploys their own by default; to share one service across a lab, point everyone at a common directory with `beak config set docker.service_dir /srv/beak_docker` (users must be in the `docker` group).
+ESM embeddings run in a Docker container on the remote. Each user deploys their own by default. A single service can be shared across a lab by setting a common directory with `beak config set docker.service_dir /srv/beak_docker` (users must be in the `docker` group).
 
-## Package Structure
+## Package structure
 
 ```
 src/beak/
@@ -129,7 +127,7 @@ src/beak/
 
 ### Projects
 
-A project is a target-centric analysis hub on disk at `~/.beak/projects/<name>/`. It anchors on one protein sequence and accretes layers (homolog sets, taxonomy, structure, conservation), each keyed back to the target's residue positions.
+A project is a directory at `~/.beak/projects/<name>/`. It anchors on one protein sequence and accumulates layers (homolog sets, taxonomy, structure, conservation), each keyed back to the target's residue positions.
 
 ```bash
 beak project init my_kinase --uniprot P00533     # from a UniProt accession
@@ -139,11 +137,11 @@ beak project status my_kinase                      # which layers are populated 
 beak ui                                            # browse and build projects in the TUI
 ```
 
-`beak ui` opens the Textual interface, where most project work happens: adding homolog sets, inspecting alignments and taxonomy, running comparative analyses, and submitting remote jobs.
+`beak ui` opens the Textual interface, which covers most project work: adding homolog sets, inspecting alignments and taxonomy, running comparative analyses, and submitting remote jobs.
 
 ### Remote building blocks
 
-`BeakSession` is the recommended entry point for scripting remote jobs: one SSH connection fanned out to per-job-type managers, all reading defaults from `~/.beak/config.toml`.
+`BeakSession` is the entry point for scripting remote jobs. It opens one SSH connection and fans it out to per-job-type managers, all reading defaults from `~/.beak/config.toml`.
 
 ```python
 from beak.remote import BeakSession
@@ -206,9 +204,9 @@ beak features model.cif --format parquet                # per-residue structural
 
 ## Agentic workflows
 
-These properties carry over when an agent drives BEAK rather than a person. An LLM agent operating on a BEAK project reads the same `~/.beak/config.toml` and the same project manifest a human does. Agent-launched jobs inherit the same server, tools, thread caps, and presets, so work stays consistent across sessions and between agents and people rather than each run reinventing parameters.
+An LLM agent operating on a BEAK project reads the same `~/.beak/config.toml` and the same project manifest a person does. Agent-launched jobs inherit the same server, tools, thread caps, and presets, so a run started by an agent is configured identically to one started interactively.
 
-Every agent-relevant command speaks JSON and blocks cleanly:
+Every agent-relevant command accepts `--json`:
 
 ```bash
 beak doctor --json                                   # {ok, tools, databases, disk, load}; gate on .ok
@@ -217,7 +215,7 @@ beak search query.fasta --db uniref90 --preset broad --json --wait --reuse
 beak results a1b2c3d4 --json                         # {results_path: ...}
 ```
 
-`--wait` blocks to a terminal state and sets the exit code, so an agent branches on `$?` instead of scraping tables. `--reuse` keeps a retried step from launching a duplicate of an expensive search. `--dry-run` previews a plan offline. `beak doctor --json` reports server load so an agent throttles itself on shared compute. The full contract, covering the machine-mode loop, job-state surfaces, exit codes, and shared-server etiquette, is in [AGENTS.md](AGENTS.md).
+`--wait` blocks to a terminal state and sets the exit code, so an agent branches on `$?` instead of parsing tables. `--reuse` prevents a retried step from submitting a duplicate search. `--dry-run` validates the plan without connecting. `beak doctor --json` reports server load, which an agent can use to throttle itself on shared compute. [AGENTS.md](AGENTS.md) has the full contract: the machine-mode loop, job-state surfaces, exit codes, and shared-server etiquette.
 
 ## Citation
 
