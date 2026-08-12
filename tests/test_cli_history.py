@@ -59,8 +59,15 @@ def project(tmp_path, monkeypatch):
                database={"name": "uniprotkb",
                          "path": "/srv/protein_sequence_databases/UniProtKB"},
                params={"preset": "exhaustive", "s": 8.5, "max_seqs": 100000},
+               invocation="beak search target.fasta --db uniprotkb "
+                          "--preset exhaustive",
+               commands=[
+                   "mmseqs createdb /j/query.fasta /j/queryDB --dbtype 1",
+                   "mmseqs search /j/queryDB /srv/db/UniProtKB /j/resultDB "
+                   "/j/tmp -s 8.5 -e 10 --max-seqs 100000",
+               ],
                outputs=[{"path": "homologs/sets/Extensive/sequences.fasta",
-                         "n_records": 7013}])
+                         "n_records": 7013, "sha256": "a" * 64}])
     record_run(proj_path, "homologs.align", tool="clustalo",
                set_name="Extensive")
     record_run(proj_path, "homologs.filter", tool="beak", set_name="Other",
@@ -151,6 +158,105 @@ def test_wide_terminal_shows_the_tool(runner, project):
     output = plain(runner.invoke(main, ['project', 'history', 'Demo']))
     assert 'mmseqs 15-6f452' in output
     assert 'clustalo' in output
+
+
+def test_full_shows_commands_and_invocation(runner, project):
+    """The command is the ground truth for what ran; show it verbatim."""
+    result = runner.invoke(main, ['project', 'history', 'Demo',
+                                  '--action', 'homologs.search', '--full'])
+    output = plain(result)
+    assert 'invoked as' in output
+    assert 'beak search target.fasta --db uniprotkb' in output
+    assert 'commands' in output
+    assert 'mmseqs search /j/queryDB /srv/db/UniProtKB' in output
+    assert '--max-seqs 100000' in output
+
+
+def test_full_shows_output_hashes(runner, project):
+    result = runner.invoke(main, ['project', 'history', 'Demo',
+                                  '--action', 'homologs.search', '--full'])
+    output = plain(result)
+    assert 'sha256' in output
+    assert 'a' * 64 in output
+
+
+def test_check_passes_when_a_file_still_matches(runner, project):
+    import hashlib
+    from beak.project.history import record_run as rec
+
+    fasta = project / "hits.fasta"
+    fasta.write_bytes(b">a\nMKV\n")
+    digest = hashlib.sha256(b">a\nMKV\n").hexdigest()
+    rec(project, "homologs.search",
+        outputs=[{"path": "hits.fasta", "sha256": digest}])
+
+    result = runner.invoke(main, ['project', 'history', 'Demo',
+                                  '--action', 'homologs.search', '--check'])
+    output = plain(result)
+    assert 'ok' in output
+    assert 'No output contradicts its recorded hash' in output
+
+
+def test_check_fails_with_exit_code_when_a_file_changed(runner, project):
+    """A changed output is the one state a script should branch on."""
+    import hashlib
+    from beak.project.history import record_run as rec
+
+    fasta = project / "hits.fasta"
+    fasta.write_bytes(b">a\nMKV\n")
+    stale = hashlib.sha256(b">a\nSOMETHINGELSE\n").hexdigest()
+    rec(project, "homologs.filter",
+        outputs=[{"path": "hits.fasta", "sha256": stale}])
+
+    result = runner.invoke(main, ['project', 'history', 'Demo',
+                                  '--action', 'homologs.filter', '--check'])
+    assert result.exit_code == 1
+    output = plain(result)
+    assert 'changed' in output
+    assert 'no longer match' in output
+
+
+def test_check_json_is_machine_readable(runner, project):
+    import hashlib
+    from beak.project.history import record_run as rec
+
+    fasta = project / "hits.fasta"
+    fasta.write_bytes(b">a\nMKV\n")
+    rec(project, "homologs.search", outputs=[{
+        "path": "hits.fasta",
+        "sha256": hashlib.sha256(b">a\nMKV\n").hexdigest(),
+    }])
+
+    result = runner.invoke(main, ['project', 'history', 'Demo',
+                                  '--action', 'homologs.search',
+                                  '--check', '--json'])
+    payload = json.loads(result.output)
+    statuses = {row['path']: row['status'] for row in payload}
+    assert statuses['hits.fasta'] == 'ok'
+
+
+def test_check_does_not_flag_a_path_a_later_run_rewrote(runner, project):
+    """Filtering a set must not make the search look like corruption."""
+    import hashlib
+    from beak.project.history import record_run as rec
+
+    fasta = project / "sequences.fasta"
+    fasta.write_bytes(b">a\nMKV\n>b\nM\n")
+    rec(project, "homologs.search", outputs=[{
+        "path": "sequences.fasta",
+        "sha256": hashlib.sha256(b">a\nMKV\n>b\nM\n").hexdigest(),
+    }])
+    fasta.write_bytes(b">a\nMKV\n")
+    rec(project, "homologs.filter", outputs=[{
+        "path": "sequences.fasta",
+        "sha256": hashlib.sha256(b">a\nMKV\n").hexdigest(),
+    }])
+
+    result = runner.invoke(main, ['project', 'history', 'Demo', '--check'])
+    assert result.exit_code == 0
+    output = plain(result)
+    assert 'superseded' in output
+    assert 'changed' not in output
 
 
 def test_no_history_says_so_without_erroring(runner, tmp_path, monkeypatch):

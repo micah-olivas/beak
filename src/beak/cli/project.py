@@ -201,20 +201,26 @@ def project_status(ctx, name, json_local):
 @click.option('-n', '--limit', default=0, type=int,
               help='Show only the last N runs (default: all).')
 @click.option('--full', is_flag=True,
-              help='Expand every parameter instead of a one-line summary.')
+              help='Expand every parameter, command, and file instead of a '
+                   'one-line summary.')
+@click.option('--check', is_flag=True,
+              help="Re-hash each run's outputs and report whether the files "
+                   'on disk are still the ones it produced.')
 @click.option('--json', 'json_local', is_flag=True,
               help='Emit the runs as a JSON array on stdout.')
 @click.pass_context
-def project_history(ctx, name, set_name, action, limit, full, json_local):
+def project_history(ctx, name, set_name, action, limit, full, check, json_local):
     """Show what was run against a project, and with what settings.
 
     Reads `history.toml`, the append-only record written alongside the
     manifest. Unlike the manifest's `job_id` pointers, these entries
-    survive remote scratch cleanup, so the parameters that produced an
-    artefact stay readable after the job directory is gone.
+    survive remote scratch cleanup, so the parameters, commands, and
+    file hashes that produced an artefact stay readable after the job
+    directory is gone.
     """
     from rich.table import Table
     from ..project import BeakProject, BeakProjectError
+    from ..project.history import verify_outputs
     from .theme import get_console, BEAK_BLUE
     from ._common import json_mode, emit_json
 
@@ -232,6 +238,16 @@ def project_history(ctx, name, set_name, action, limit, full, json_local):
                 else [r for r in runs if r.get('action') == action])
     if limit and limit > 0:
         runs = runs[-limit:]
+
+    if check:
+        # Verify against the unfiltered history: whether a path was
+        # later rewritten is a fact about the whole record, and a --set
+        # or --action filter would hide the run that superseded it.
+        rows = verify_outputs(proj.path)
+        shown = {r.get('id') for r in runs}
+        rows = [row for row in rows if row['run'] in shown]
+        _report_check(ctx, proj, rows, json_local)
+        return
 
     if json_mode(ctx, json_local):
         emit_json([_jsonable(r) for r in runs])
@@ -361,6 +377,18 @@ def _print_run_detail(console, run: dict) -> None:
             for k, v in values.items():
                 console.print(f"    {k:20s} {v}")
 
+    if run.get('invocation'):
+        console.print("  [bold]invoked as[/bold]")
+        console.print(f"    {run['invocation']}",
+                      overflow="ignore", crop=False)
+
+    # Printed without wrapping so a copied line is runnable; long mmseqs
+    # invocations are meant to be scrolled, not reflowed.
+    if run.get('commands'):
+        console.print("  [bold]commands[/bold]")
+        for command in run['commands']:
+            console.print(f"    {command}", overflow="ignore", crop=False)
+
     for section in ('inputs', 'outputs'):
         entries = run.get(section) or []
         if entries:
@@ -373,10 +401,77 @@ def _print_run_detail(console, run: dict) -> None:
                     detail.append(_human_size(entry['bytes']))
                 suffix = f"  [dim]({', '.join(detail)})[/dim]" if detail else ""
                 console.print(f"    {entry.get('path', '?')}{suffix}")
+                if entry.get('sha256'):
+                    console.print(f"      [dim]sha256 {entry['sha256']}[/dim]")
 
     if run.get('note'):
         console.print(f"  [dim]{run['note']}[/dim]")
     console.print()
+
+
+_CHECK_STYLES = {
+    'ok': ('green', '='),
+    'changed': ('red', '!'),
+    'missing': ('yellow', '?'),
+    'unhashed': ('dim', '-'),
+    'superseded': ('dim', '~'),
+}
+
+
+def _report_check(ctx, proj, rows: list, json_local: bool) -> None:
+    """Render `--check` results and set a scriptable exit code."""
+    from rich.table import Table
+    from .theme import get_console, BEAK_BLUE
+    from ._common import json_mode, emit_json
+
+    if json_mode(ctx, json_local):
+        emit_json(rows)
+    else:
+        console = get_console()
+        console.print(f"\n[brand]Checking outputs: {proj.name}[/brand]")
+        console.print(f"[dim]{proj.history_path}[/dim]\n")
+
+        if not rows:
+            console.print("[dim]No recorded outputs to check.[/dim]\n")
+            return
+
+        table = Table(border_style=BEAK_BLUE)
+        table.add_column("Run", style="dim", no_wrap=True)
+        table.add_column("Action", style="bold", no_wrap=True)
+        table.add_column("", no_wrap=True)
+        table.add_column("Status", no_wrap=True)
+        table.add_column("File", overflow="ellipsis", no_wrap=True)
+
+        for row in rows:
+            style, glyph = _CHECK_STYLES.get(row['status'], ('dim', ' '))
+            table.add_row(
+                str(row.get('run') or '-'),
+                str(row.get('action') or '-'),
+                f"[{style}]{glyph}[/{style}]",
+                f"[{style}]{row['status']}[/{style}]",
+                row['path'],
+            )
+        console.print(table)
+
+        changed = [r for r in rows if r['status'] == 'changed']
+        if changed:
+            console.print(
+                f"\n[red]{len(changed)} output(s) no longer match the run that "
+                f"produced them.[/red]"
+            )
+        else:
+            console.print("\n[dim]No output contradicts its recorded hash.[/dim]")
+        console.print(
+            "[dim]~ superseded: a later run rewrote the file, so the earlier "
+            "hash is not what it should hold now.[/dim]\n"
+        )
+
+    # A changed output means an artefact was modified outside the run
+    # that claims to have produced it — the one state a script should
+    # branch on. Missing files are routine (sets get deleted), so they
+    # are reported without failing the command.
+    if any(r['status'] == 'changed' for r in rows):
+        ctx.exit(1)
 
 
 def _jsonable(run: dict) -> dict:

@@ -569,6 +569,7 @@ class ESMEmbeddings(RemoteJobManager):
                     'include_per_tok': include_per_tok,
                     'gpu_id': gpu_id,
                 },
+                **self._provenance_fields(job_script),
             }
 
         model_info = self.AVAILABLE_MODELS[model]

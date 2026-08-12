@@ -37,6 +37,10 @@ history is the append-only record of "what was done, in order".
 Nothing reads history to reconstruct state.
 """
 
+import hashlib
+import os
+import shlex
+import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -44,6 +48,15 @@ from typing import Any, Dict, List, Optional
 from .manifest import file_lock, read_toml, write_toml_atomic
 
 HISTORY_FILE = "history.toml"
+
+# Files larger than this are recorded by size alone. Hashing runs on
+# the pull path, and an embeddings tarball can be several GB — the
+# artefacts whose identity actually matters (FASTAs, alignments,
+# parquet tables) are all orders of magnitude under the cap, so it
+# effectively only skips the ones where hashing would stall a pull.
+MAX_HASH_BYTES = 512 * 1024 * 1024
+
+_HASH_CHUNK = 1024 * 1024
 
 # Bump when the on-disk shape changes incompatibly. Readers should
 # tolerate a file written by a newer beak rather than crashing.
@@ -166,6 +179,8 @@ def record_run(
     host: Optional[str] = None,
     remote_path: Optional[str] = None,
     database: Optional[Dict[str, Any]] = None,
+    commands: Optional[List[str]] = None,
+    invocation: Optional[str] = None,
     inputs: Optional[List[Dict[str, Any]]] = None,
     outputs: Optional[List[Dict[str, Any]]] = None,
     started_at: Optional[datetime] = None,
@@ -180,9 +195,15 @@ def record_run(
     value are written, so a local filter produces a four-line entry
     while a remote search produces a full one.
 
-    `inputs`/`outputs` are dicts of `{path, n_records, bytes}`, with
-    paths recorded relative to the project directory so history stays
-    valid when a project is moved or handed to a collaborator.
+    `inputs`/`outputs` are dicts of `{path, n_records, bytes, sha256}`,
+    built by `artefact()`. Paths are recorded relative to the project
+    directory so history stays valid when a project is moved or handed
+    to a collaborator, and the hash pins which version of each file the
+    run touched.
+
+    `commands` are the tool command lines that did the work (extracted
+    from the remote job script); `invocation` is how beak itself was
+    asked, captured in the issuing process — see `current_invocation`.
 
     The read-append-write cycle runs under `file_lock`, so two TUI
     workers pulling different layers at once can't lose one another's
@@ -231,8 +252,17 @@ def record_run(
         if started_at:
             entry["started_at"] = started_at
         entry["finished_at"] = finished_at or datetime.now()
+        if invocation:
+            entry["invocation"] = invocation
         if note:
             entry["note"] = note
+
+        # Arrays of plain strings still serialize inline, so `commands`
+        # can sit among the scalars where it reads best — right after
+        # the invocation that asked for them.
+        clean_commands = [str(c).strip() for c in (commands or []) if str(c).strip()]
+        if clean_commands:
+            entry["commands"] = clean_commands
 
         # Sub-tables must follow the scalar keys above; tomli_w orders
         # them by insertion, so append them last or the emitted TOML
@@ -272,8 +302,18 @@ def artefact(project_path: Path, file_path: Path,
 
     `n_records` means whatever the artefact counts — sequences for a
     FASTA, rows for a parquet, files for a directory of embeddings.
-    Directories get no `bytes`, since `stat()` on a directory reports
-    the size of the entry, not of the tree beneath it.
+
+    Regular files also get a `sha256`, which is what makes a recorded
+    run checkable: it pins *which version* of a file the run consumed
+    or produced, so `beak project history --check` can tell whether the
+    alignment on disk is still the one a given run wrote, and two
+    projects can be compared for a shared input. Files over
+    `MAX_HASH_BYTES` record size only.
+
+    Directories are summed recursively for `bytes` and get no hash —
+    `stat()` on a directory reports the size of the entry, not of the
+    tree, and walking a multi-GB embeddings dir to hash it would stall
+    the pull that is recording it.
     """
     file_path = Path(file_path)
     try:
@@ -283,13 +323,128 @@ def artefact(project_path: Path, file_path: Path,
     out: Dict[str, Any] = {"path": rel}
     if n_records is not None:
         out["n_records"] = int(n_records)
+
+    if file_path.is_dir():
+        total = 0
+        for root, _dirs, files in os.walk(file_path):
+            for name in files:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    continue
+        out["bytes"] = total
+        return out
+
     try:
-        stat = file_path.stat()
-        if not file_path.is_dir():
-            out["bytes"] = stat.st_size
+        out["bytes"] = file_path.stat().st_size
     except OSError:
-        pass
+        # Never written, or already gone. Recording the intended output
+        # is still better than a silent gap.
+        return out
+
+    digest = sha256_of(file_path)
+    if digest:
+        out["sha256"] = digest
     return out
+
+
+def sha256_of(file_path: Path) -> Optional[str]:
+    """Hex sha256 of a file, or None if unreadable or over the cap."""
+    file_path = Path(file_path)
+    try:
+        if file_path.stat().st_size > MAX_HASH_BYTES:
+            return None
+        digest = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(_HASH_CHUNK), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def current_invocation() -> str:
+    """How beak was invoked in this process, as a copy-pasteable line.
+
+    Recorded so a run says not just what ran remotely but how it was
+    asked for — `beak search x.fasta --db uniprotkb --preset
+    exhaustive` versus `beak ui`, which distinguishes a scripted,
+    reproducible operation from an interactive one.
+
+    Must be captured in the process that *issues* the operation. A
+    remote job is recorded at pull time, often by the TUI, so its
+    invocation is stored in the job record at submit time and lifted
+    from there — reading argv at pull time would claim every search was
+    issued by `beak ui`.
+    """
+    argv = list(sys.argv) or ["beak"]
+    argv[0] = Path(argv[0]).name
+    try:
+        return shlex.join(argv)
+    except AttributeError:  # Python < 3.8
+        return " ".join(shlex.quote(a) for a in argv)
+
+
+def verify_outputs(project_path: Path,
+                   runs: Optional[List[Dict[str, Any]]] = None
+                   ) -> List[Dict[str, Any]]:
+    """Compare each run's recorded output hashes against what's on disk.
+
+    Returns one row per recorded output, oldest run first, each with a
+    `status`:
+
+        ok          the file is byte-identical to what the run wrote
+        changed     the file exists but its content differs
+        missing     the file is gone
+        unhashed    no sha256 was recorded (a directory, or over the cap)
+        superseded  a later run rewrote this path, so this run's hash
+                    is not what the file is expected to hold now
+
+    `superseded` matters because history is append-only: after a filter
+    rewrites `sequences.fasta`, the search run that originally produced
+    it legitimately no longer matches, and reporting that as `changed`
+    would cry wolf on every project that has ever been filtered.
+    """
+    project_path = Path(project_path)
+    runs = read_runs(project_path) if runs is None else list(runs)
+
+    # Last writer per path wins; everything earlier is superseded.
+    last_writer: Dict[str, int] = {}
+    for index, run in enumerate(runs):
+        for out in run.get("outputs") or []:
+            if out.get("path"):
+                last_writer[str(out["path"])] = index
+
+    # One hash per file, however many runs reference it.
+    digests: Dict[str, Optional[str]] = {}
+    rows: List[Dict[str, Any]] = []
+
+    for index, run in enumerate(runs):
+        for out in run.get("outputs") or []:
+            rel = str(out.get("path") or "")
+            if not rel:
+                continue
+            row = {
+                "run": run.get("id"),
+                "action": run.get("action"),
+                "path": rel,
+                "recorded_sha256": out.get("sha256"),
+            }
+            target = project_path / rel
+            if last_writer.get(rel) != index:
+                row["status"] = "superseded"
+            elif not target.exists():
+                row["status"] = "missing"
+            elif not out.get("sha256"):
+                row["status"] = "unhashed"
+            else:
+                if rel not in digests:
+                    digests[rel] = sha256_of(target)
+                row["actual_sha256"] = digests[rel]
+                row["status"] = ("ok" if digests[rel] == out["sha256"]
+                                 else "changed")
+            rows.append(row)
+    return rows
 
 
 def fields_from_job(job_id: str, job_record: Dict[str, Any],
@@ -322,6 +477,13 @@ def fields_from_job(job_id: str, job_record: Dict[str, Any],
                                             "algorithm", "output_format")},
                 "remote_path": record.get("remote_path"),
                 "submitted_at": record.get("submitted_at"),
+                # A pipeline runs one script for every stage, so its
+                # commands and invocation belong to the whole job, not
+                # to the step. Carry them through unfiltered — better a
+                # superset than nothing. `commands` is narrowed to this
+                # step's tool below.
+                "commands": record.get("commands"),
+                "invocation": record.get("invocation"),
             }
             for key in ("database", "preset", "algorithm", "output_format"):
                 if merged.get(key) is not None:
@@ -354,11 +516,25 @@ def fields_from_job(job_id: str, job_record: Dict[str, Any],
         except ValueError:
             started_at = None
 
+    # Keep only the commands run by this job's own tool. A pipeline
+    # script issues mmseqs, clustalo and taxonomy calls in sequence;
+    # attributing all of them to the alignment run would misreport what
+    # produced the alignment.
+    commands = [str(c) for c in (record.get("commands") or []) if str(c).strip()]
+    if tool and commands:
+        matching = [c for c in commands if c.split(None, 1)[:1] == [tool]]
+        # `docker compose … exec … python generate_embeddings.py` is the
+        # embeddings tool but its first token is `docker`, so an empty
+        # match means "can't attribute" rather than "nothing ran".
+        commands = matching or commands
+
     fields: Dict[str, Any] = {
         "job_id": job_id,
         "tool": tool,
         "params": params,
         "database": database,
+        "commands": commands,
+        "invocation": record.get("invocation"),
         "started_at": started_at,
         "remote_path": record.get("remote_path"),
     }

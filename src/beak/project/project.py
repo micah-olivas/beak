@@ -13,7 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .history import HISTORY_FILE, artefact, read_runs, record_run
+from .history import (HISTORY_FILE, artefact, current_invocation, read_runs,
+                      record_run)
 # `_lock_for` lives in manifest.py so the manifest writer and the
 # history appender share one per-path registry. Threads can recurse
 # (e.g. update_active_set calling write inside the lock), so it hands
@@ -116,6 +117,7 @@ class BeakProject:
         proj.record_run(
             "project.init",
             tool="beak",
+            invocation=current_invocation(),
             params={
                 "source": "uniprot" if uniprot_id else "file",
                 "uniprot_id": uniprot_id,
@@ -170,6 +172,7 @@ class BeakProject:
         # with the directory, so the record stays with its project.
         try:
             self.record_run("project.rename", tool="beak",
+                            invocation=current_invocation(),
                             params={"from": old_name, "to": new_name})
         except Exception:  # noqa: BLE001
             pass
@@ -391,7 +394,8 @@ class BeakProject:
         # the history entry is the only surviving evidence that this
         # set ever existed. That is deliberate — append-only means a
         # deletion is itself a recorded event.
-        self.record_run("homologs.delete", tool="beak", set_name=name)
+        self.record_run("homologs.delete", tool="beak", set_name=name,
+                        invocation=current_invocation())
         return True
 
     def rename_homolog_set(self, old_name: str, new_name: str) -> bool:
@@ -479,6 +483,7 @@ class BeakProject:
             "homologs.rename",
             tool="beak",
             set_name=new_name,
+            invocation=current_invocation(),
             params={"from": old_name, "to": new_name},
         )
         return True
@@ -587,6 +592,7 @@ class BeakProject:
             "homologs.filter",
             tool="beak",
             set_name=set_name,
+            invocation=current_invocation(),
             params={
                 "min_length": min_len,
                 "max_length": max_len,
@@ -703,6 +709,7 @@ class BeakProject:
             "homologs.dedupe",
             tool="beak",
             set_name=set_name,
+            invocation=current_invocation(),
             params={
                 "match": "exact_sequence_case_insensitive",
                 "n_before": n_kept + n_dropped,

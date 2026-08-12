@@ -320,6 +320,7 @@ rm -rf {remote_job_path}/tmp
                 'pid': pid,
                 'preset': preset,
                 'parameters': final_params,
+                **self._provenance_fields(job_script),
             }
 
         if not quiet:
