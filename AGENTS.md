@@ -187,16 +187,76 @@ Fetch       beak results <id> --json   # JSON of downloaded result paths
 Projects    beak project init <name> (--uniprot <id> | --sequence <fa>) --json
             beak project list --json   # array of project summaries
             beak project status <name> --json   # target + per-layer state + sizes
+            beak project history <name> --json  # every run + its parameters
+            # history also takes: --set N  --action A  -n N  --full  --check
 
 Avoid       beak ui, --watch, --follow, beak config init   # interactive / never-return
 ```
+
+## Run history
+
+Every operation that touches a project appends a `[[run]]` to
+`~/.beak/projects/<name>/history.toml`. Each run records:
+
+| Field                | What it holds                                            |
+| -------------------- | -------------------------------------------------------- |
+| `action`             | dotted verb, e.g. `homologs.search`                       |
+| `tool`, `tool_version` | the binary that ran and its version on the remote       |
+| `params`, `database` | the full parameter set and the database it searched       |
+| `commands`           | the tool command lines that did the work                  |
+| `invocation`         | how beak itself was asked, as a copy-pasteable line       |
+| `inputs`, `outputs`  | files with `n_records`, `bytes`, and `sha256`             |
+| `job_id`, `host`     | the remote job it came from                               |
+
+Both remote jobs and local ones (filter, dedupe, rename) are covered.
+
+This is the place to look up how an artefact was produced. The manifest keeps a
+`job_id` per layer, but `~/.beak/jobs.json` — the only other copy of a job's
+parameters — is deleted when remote scratch is cleaned up after a successful
+pull, which leaves those pointers dangling. History is written before that
+cleanup runs, so it survives.
+
+```bash
+beak project history Em_PafA --json                      # every run
+beak project history Em_PafA --action homologs.search    # one action
+beak project history Em_PafA --action homologs.          # trailing dot = prefix
+beak project history Em_PafA --set Extensive --full      # one set, expanded
+beak project history Em_PafA --check --json              # re-hash the outputs
+```
+
+Actions are dotted verbs: `project.init`, `project.rename`, `homologs.search`,
+`homologs.align`, `homologs.filter`, `homologs.dedupe`, `homologs.rename`,
+`homologs.delete`, `taxonomy.lca`, `embeddings.compute`.
+
+### Checking that files still match
+
+`--check` re-hashes each recorded output and reports a per-file `status`:
+
+| Status       | Meaning                                                       |
+| ------------ | ------------------------------------------------------------- |
+| `ok`         | byte-identical to what the run wrote                           |
+| `changed`    | the file exists but its content differs                        |
+| `missing`    | the file is gone                                               |
+| `unhashed`   | no hash recorded (a directory, or over the 512 MB cap)         |
+| `superseded` | a later run rewrote this path, so this run's hash is not current |
+
+Exit code is `1` if anything is `changed` — an artefact modified outside the run
+that claims to have produced it. `missing` is routine (sets get deleted) and
+does not fail the command. `superseded` is the normal state of any file a later
+run rewrote: after a filter, the search that first produced `sequences.fasta`
+legitimately no longer matches it.
+
+The file is append-only and additive — nothing reads it to reconstruct project
+state, so it is safe to parse and safe to ignore. Projects created before this
+landed have no history and cannot get one retroactively; runs are recorded from
+the next operation onward.
 
 ## Offline vs. remote
 
 Only search, taxonomy, alignment, embeddings, and HMMER need the remote. Project
 management, structure feature extraction, conservation, comparative analysis,
-and export all run locally with no SSH. An agent doing purely local analysis
-does not need `beak config` / `beak doctor` to succeed.
+run history, and export all run locally with no SSH. An agent doing purely local
+analysis does not need `beak config` / `beak doctor` to succeed.
 
 ## Exit codes
 

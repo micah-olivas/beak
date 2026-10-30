@@ -109,6 +109,63 @@ def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
     return entries
 
 
+def extract_commands(script: str, tools) -> list:
+    """The analysis-tool command lines inside a generated job script.
+
+    Every manager builds a bash script, uploads it as `run.sh`, and
+    launches it with nohup. That script is the ground truth for what
+    ran — and it lives in the remote job dir, which scratch cleanup
+    deletes. Pulling the tool invocations out at submit time is what
+    lets `history.toml` record the command that produced an artefact.
+
+    Selects by allowlist rather than by excluding shell syntax: a line
+    is kept only when its first token is one of `tools`. That keeps the
+    result to the commands a user would want to re-run or cite, and
+    skips the scaffolding — status echoes, readiness loops, the awk
+    pre-filter, `rm -rf` of scratch. A script using some tool beak
+    doesn't know about yields nothing rather than shell noise.
+
+    Callers pass `RemoteJobManager.VERSION_PROBES` keys, so the set of
+    recognized binaries is the same one `beak doctor` probes versions
+    for and the two cannot drift.
+
+    Logging plumbing is stripped: `2>&1 | tee .../mmseqs.log` and an
+    `|| echo "…"` fallback say nothing about how the result was
+    computed, and leaving them in makes the record unreadable.
+    """
+    tools = set(tools or ())
+    if not tools:
+        return []
+
+    # Join backslash continuations first — every multi-line mmseqs
+    # invocation in these scripts is one logical command.
+    joined = re.sub(r'\\\s*\n\s*', ' ', script or '')
+
+    commands = []
+    for raw in joined.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.split(None, 1)[0] not in tools:
+            continue
+        commands.append(_strip_shell_plumbing(line))
+    return [c for c in commands if c]
+
+
+def _strip_shell_plumbing(line: str) -> str:
+    """Reduce a shell line to the command, dropping logging and fallbacks."""
+    # A `|| echo "…"` fallback is error handling, not computation.
+    for sep in (' || ', ' && '):
+        if sep in line:
+            line = line.split(sep, 1)[0]
+    # `| tee [-a] <path>` exists only to write the job log.
+    line = re.sub(r'\s*\|\s*tee(\s+-\w+)*\s+\S+', '', line)
+    # Redirections and fd duplications, wherever they appear.
+    line = re.sub(r'\s*\d?>>?\s*\S+', '', line)
+    line = line.replace('2>&1', '')
+    return re.sub(r'\s+', ' ', line).strip()
+
+
 class RemoteJobManager:
     """Base class for remote job management.
 
@@ -683,6 +740,33 @@ class RemoteJobManager:
         tmp.write(content)
         tmp.close()
         return tmp.name
+
+    def _provenance_fields(self, job_script: str) -> Dict:
+        """`commands` + `invocation` to store alongside a job record.
+
+        Both have to be captured here, at submit time, because neither
+        is recoverable afterwards: the script lives in the remote job
+        dir that scratch cleanup deletes, and argv belongs to this
+        process rather than to whichever one later pulls the result
+        (usually the TUI). `beak.project.history` lifts them out of the
+        job record when it writes the run.
+
+        Never raises. Recording how a job was launched must not be able
+        to fail the launch.
+        """
+        fields: Dict = {}
+        try:
+            commands = extract_commands(job_script, self.VERSION_PROBES.keys())
+            if commands:
+                fields['commands'] = commands
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from ..project.history import current_invocation
+            fields['invocation'] = current_invocation()
+        except Exception:  # noqa: BLE001
+            pass
+        return fields
 
     # ── Project management ──────────────────────────────────────────
 

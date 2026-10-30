@@ -290,6 +290,7 @@ rm -rf {remote_job_path}/tmp {remote_job_path}/queryDB* {remote_job_path}/taxono
                 'status': 'SUBMITTED',
                 'pid': pid,
                 'parameters': {**mmseqs_params, 'tax_lineage': tax_lineage},
+                **self._provenance_fields(job_script),
             }
 
         if not quiet:

@@ -8,12 +8,18 @@ add-structures, import, refresh, etc. land in subsequent commits.
 import json
 import re
 import shutil
-import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .history import (HISTORY_FILE, artefact, current_invocation, read_runs,
+                      record_run)
+# `_lock_for` lives in manifest.py so the manifest writer and the
+# history appender share one per-path registry. Threads can recurse
+# (e.g. update_active_set calling write inside the lock), so it hands
+# back an RLock, not a Lock.
+from .manifest import lock_for as _lock_for
 from .manifest import read_manifest, write_manifest
 
 PROJECTS_DIR = Path.home() / ".beak" / "projects"
@@ -22,21 +28,6 @@ _NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$')
 
 # Cached size in [stats] is reused for this many seconds in cached_size().
 _SIZE_CACHE_TTL = 3600
-
-# Per-path RLocks shared across BeakProject instances pointing at the
-# same directory. Threads can recurse (e.g. update_active_set calling
-# write inside the lock), so RLock not Lock.
-_MANIFEST_LOCKS: Dict[str, threading.RLock] = {}
-_MANIFEST_LOCKS_GUARD = threading.Lock()
-
-
-def _lock_for(path: Path) -> threading.RLock:
-    key = str(path.resolve())
-    with _MANIFEST_LOCKS_GUARD:
-        lk = _MANIFEST_LOCKS.get(key)
-        if lk is None:
-            lk = _MANIFEST_LOCKS[key] = threading.RLock()
-        return lk
 
 
 def _deep_update(dst: Dict[str, Any], src: Dict[str, Any]) -> None:
@@ -118,7 +109,24 @@ class BeakProject:
             "target": meta,
         }
         write_manifest(path / "beak.project.toml", manifest)
-        return cls(path)
+
+        proj = cls(path)
+        # First entry in every project's history: where the target
+        # sequence — the coordinate system everything else is keyed on
+        # — actually came from.
+        proj.record_run(
+            "project.init",
+            tool="beak",
+            invocation=current_invocation(),
+            params={
+                "source": "uniprot" if uniprot_id else "file",
+                "uniprot_id": uniprot_id,
+                "sequence_file": str(sequence_file) if sequence_file else None,
+                "length": meta.get("length"),
+            },
+            outputs=[proj.artefact(proj.target_sequence_path, n_records=1)],
+        )
+        return proj
 
     @classmethod
     def load(cls, name: str) -> "BeakProject":
@@ -136,6 +144,7 @@ class BeakProject:
         """
         if new_name == self.name:
             return
+        old_name = self.name
         if not _NAME_RE.match(new_name):
             raise BeakProjectError(
                 f"Invalid project name '{new_name}'. Use letters, digits, "
@@ -156,6 +165,16 @@ class BeakProject:
             with self.mutate() as m:
                 m.setdefault("project", {})["name"] = new_name
         except Exception:  # noqa: BLE001 — best-effort manifest sync
+            pass
+        # Best-effort for the same reason as the manifest sync above:
+        # the directory has already moved, so failing here would report
+        # a rename that in fact succeeded. `history.toml` travelled
+        # with the directory, so the record stays with its project.
+        try:
+            self.record_run("project.rename", tool="beak",
+                            invocation=current_invocation(),
+                            params={"from": old_name, "to": new_name})
+        except Exception:  # noqa: BLE001
             pass
 
     def remote_job_ids(self) -> List[str]:
@@ -269,6 +288,29 @@ class BeakProject:
             yield data
             write_manifest(self.manifest_path, data)
 
+    # ---- history ----
+
+    @property
+    def history_path(self) -> Path:
+        return self.path / HISTORY_FILE
+
+    def record_run(self, action: str, **fields) -> str:
+        """Append a run to `history.toml`. See `history.record_run`.
+
+        Thin pass-through so callers holding a `BeakProject` don't have
+        to reach for the module. Returns the new run's id.
+        """
+        return record_run(self.path, action, **fields)
+
+    def runs(self) -> List[Dict[str, Any]]:
+        """Every recorded run, oldest first."""
+        return read_runs(self.path)
+
+    def artefact(self, file_path: Path,
+                 n_records: Optional[int] = None) -> Dict[str, Any]:
+        """Describe a file for a run's `inputs`/`outputs`."""
+        return artefact(self.path, file_path, n_records)
+
     # ---- multi-set homologs ----
     #
     # Each project can host several sets of hits/alignments under
@@ -347,6 +389,13 @@ class BeakProject:
                 m["homologs"] = homologs
             else:
                 m.pop("homologs", None)
+
+        # The set's directory is gone and its manifest entry with it;
+        # the history entry is the only surviving evidence that this
+        # set ever existed. That is deliberate — append-only means a
+        # deletion is itself a recorded event.
+        self.record_run("homologs.delete", tool="beak", set_name=name,
+                        invocation=current_invocation())
         return True
 
     def rename_homolog_set(self, old_name: str, new_name: str) -> bool:
@@ -426,6 +475,17 @@ class BeakProject:
             for e in (m.get("embeddings") or {}).get("sets") or []:
                 if e.get("source_homologs_set") == old_name:
                     e["source_homologs_set"] = new_name
+
+        # Records the rename against the *new* name, with the old one
+        # in params — so earlier runs referencing `set = "<old_name>"`
+        # can still be traced forward to what the set is called now.
+        self.record_run(
+            "homologs.rename",
+            tool="beak",
+            set_name=new_name,
+            invocation=current_invocation(),
+            params={"from": old_name, "to": new_name},
+        )
         return True
 
     def filter_homolog_set_by_length(
@@ -523,6 +583,24 @@ class BeakProject:
                     s["remote"] = remote
                     s["last_updated"] = datetime.now()
                     break
+
+        # Recorded after the fact so `n_dropped` is real rather than
+        # predicted. Without this the manifest shows a set of n_kept
+        # sequences with no trace that it was ever filtered — identical
+        # to a search that happened to return n_kept.
+        self.record_run(
+            "homologs.filter",
+            tool="beak",
+            set_name=set_name,
+            invocation=current_invocation(),
+            params={
+                "min_length": min_len,
+                "max_length": max_len,
+                "n_before": n_total,
+                "n_after": n_kept,
+            },
+            outputs=[self.artefact(fasta, n_records=n_kept)],
+        )
 
         return n_kept
 
@@ -623,6 +701,23 @@ class BeakProject:
                     s["remote"] = remote
                     s["last_updated"] = datetime.now()
                     break
+
+        # Only reached when something was actually dropped — the
+        # no-op case returns above without touching the FASTA, and a
+        # run that changed nothing isn't worth a history entry.
+        self.record_run(
+            "homologs.dedupe",
+            tool="beak",
+            set_name=set_name,
+            invocation=current_invocation(),
+            params={
+                "match": "exact_sequence_case_insensitive",
+                "n_before": n_kept + n_dropped,
+                "n_after": n_kept,
+                "n_dropped": n_dropped,
+            },
+            outputs=[self.artefact(fasta, n_records=n_kept)],
+        )
 
         return n_kept, n_dropped
 

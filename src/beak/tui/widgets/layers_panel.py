@@ -99,6 +99,60 @@ def _atomic_copy(src: Path, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
+def _probe_version(mgr, tool: Optional[str]) -> Optional[str]:
+    """Best-effort remote version string for `tool`, or None.
+
+    Runs on the connection the pull just used, so it costs two cheap
+    commands rather than a new SSH handshake. Never raises: an
+    unreachable host or an unknown binary must not fail a pull that
+    has already written its artefact to disk.
+    """
+    if not tool:
+        return None
+    try:
+        return mgr._probe_tool_version(tool) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _record_pull_run(project, mgr, job_id: str, action: str, **fields) -> None:
+    """Copy a finished job's parameters into the project's history.
+
+    Must run BEFORE `_scratch_cleanup`, which drops the jobs.json
+    entry this reads from. That ordering is the entire reason the
+    history file exists: after cleanup the manifest's `job_id` is a
+    dangling pointer and the settings that produced the artefact are
+    unrecoverable.
+
+    Raises on failure rather than swallowing. Pull workers call this
+    before setting `local_landed`, so a history write that fails
+    leaves the remote scratch in place and the pull retryable —
+    consistent with how a failed manifest update is handled. Silently
+    skipping would trade a retryable error for permanent data loss.
+    """
+    from ...project.history import fields_from_job
+
+    try:
+        record = (mgr._load_job_db() or {}).get(job_id) or {}
+    except Exception:  # noqa: BLE001
+        # A corrupt/missing jobs.json costs us the parameters but must
+        # not cost us the run entry — action, outputs and timing are
+        # still worth recording.
+        record = {}
+
+    # `action` lets a pipeline record resolve which of its steps
+    # produced this artefact — a pipeline job_id is stamped onto
+    # several manifest layers at once.
+    job_fields = fields_from_job(job_id, record, action)
+    job_fields.setdefault("tool_version", _probe_version(mgr, job_fields.get("tool")))
+    try:
+        job_fields.setdefault("host", mgr.conn.host)
+    except Exception:  # noqa: BLE001
+        pass
+    job_fields.update(fields)
+    project.record_run(action, **job_fields)
+
+
 def _scratch_cleanup(mgr, job_id: str, on_warn=None) -> None:
     """rm -rf the remote job dir + drop the local jobs.json entry.
 
@@ -976,6 +1030,13 @@ class LayersPanel(Vertical):
                 n_homologs=n,
                 last_updated=datetime.now(),
             )
+            _record_pull_run(
+                self._project, mgr, job_id, "homologs.search",
+                set_name=self._project.active_set_name(),
+                inputs=[self._project.artefact(
+                    self._project.target_sequence_path, n_records=1)],
+                outputs=[self._project.artefact(dest, n_records=n)],
+            )
             local_landed = True
 
             self.app.call_from_thread(
@@ -992,7 +1053,7 @@ class LayersPanel(Vertical):
             # remote. Otherwise they'll waste a re-search.
             if file_on_disk:
                 self._cleanup_warn(
-                    f"Homologs file written but manifest update failed: "
+                    f"Homologs file written but bookkeeping failed: "
                     f"{e}. The remote scratch is preserved — retry the "
                     f"pull or re-open the project to recover."
                 )
@@ -1050,6 +1111,14 @@ class LayersPanel(Vertical):
                 cache = homologs_dir / cache_name
                 if cache.exists():
                     cache.unlink()
+
+            _record_pull_run(
+                self._project, mgr, job_id, "homologs.align",
+                set_name=self._project.active_set_name(),
+                inputs=[self._project.artefact(
+                    homologs_dir / "sequences.fasta")],
+                outputs=[self._project.artefact(dest, n_records=n)],
+            )
             local_landed = True
 
             self.app.call_from_thread(
@@ -1058,7 +1127,7 @@ class LayersPanel(Vertical):
         except Exception as e:  # noqa: BLE001
             if file_on_disk:
                 self._cleanup_warn(
-                    f"Alignment file written but manifest update failed: "
+                    f"Alignment file written but bookkeeping failed: "
                     f"{e}. The remote scratch is preserved."
                 )
             else:
@@ -1197,6 +1266,20 @@ class LayersPanel(Vertical):
                 model=model,
                 last_updated=datetime.now(),
             )
+            # Resolve the owning set from the same job-keyed lookup the
+            # manifest update uses — the user may have switched active
+            # sets while the job ran.
+            source_set = None
+            for entry in self._project.embeddings_sets():
+                if (entry.get("remote") or {}).get("job_id") == job_id:
+                    source_set = entry.get("source_homologs_set")
+                    break
+            _record_pull_run(
+                self._project, mgr, job_id, "embeddings.compute",
+                set_name=source_set,
+                model=model or None,
+                outputs=[self._project.artefact(embeddings_dir, n_records=n)],
+            )
             local_landed = True
 
             self.app.call_from_thread(
@@ -1205,7 +1288,7 @@ class LayersPanel(Vertical):
         except Exception as e:  # noqa: BLE001
             if files_on_disk:
                 self._cleanup_warn(
-                    f"Embeddings extracted but manifest update failed: "
+                    f"Embeddings extracted but bookkeeping failed: "
                     f"{e}. The remote scratch is preserved — re-open "
                     f"the project to recover."
                 )
@@ -1297,6 +1380,13 @@ class LayersPanel(Vertical):
                 tax = manifest.setdefault("taxonomy", {})
                 tax["n_assigned"] = int(len(df))
                 tax["last_updated"] = datetime.now()
+            _record_pull_run(
+                self._project, mgr, job_id, "taxonomy.lca",
+                set_name=self._project.active_set_name(),
+                outputs=[self._project.artefact(
+                    homologs_dir / "taxonomy_mmseqs.parquet",
+                    n_records=int(len(df)))],
+            )
             local_landed = True
 
             self.app.call_from_thread(
@@ -1335,7 +1425,7 @@ class LayersPanel(Vertical):
         except Exception as e:  # noqa: BLE001
             if file_on_disk:
                 self._cleanup_warn(
-                    f"Taxonomy parquet written but manifest update "
+                    f"Taxonomy parquet written but bookkeeping "
                     f"failed: {e}. Remote scratch is preserved."
                 )
             else:

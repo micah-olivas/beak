@@ -303,6 +303,7 @@ fi
                 'status': 'SUBMITTED',
                 'pid': pid,
                 'parameters': align_params,
+                **self._provenance_fields(job_script),
             }
 
         if not quiet:
