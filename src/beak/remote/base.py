@@ -15,6 +15,29 @@ from datetime import datetime
 from typing import Dict, Optional
 
 
+def job_script_preamble(remote_job_path: str, cleanup: str = "") -> str:
+    """Shell lines that make a job script record FAILED on any error.
+
+    `set -e` alone is not enough: beak's scripts pipe tools through
+    `tee`, and without `pipefail` a pipeline's exit status is tee's, so a
+    failed `mmseqs search` read as success. The ERR trap writes FAILED
+    before `set -e` exits, so a crash never leaves status.txt at RUNNING.
+    Commands in an `if` test or an `||` list don't fire the trap, so
+    deliberate best-effort steps (`cmd || echo skipped`) still work.
+
+    `cleanup` is a space-separated list of paths or globs to delete on
+    failure. Scratch such as the MMseqs2 tmp dir can be very large, and the
+    script's own cleanup at the end never runs once `set -e` exits.
+    """
+    remove = f"; rm -rf {cleanup}" if cleanup else ""
+    status = f"{remote_job_path}/status.txt"
+    return (
+        "set -eo pipefail\n"
+        f"trap 'echo \"Job failed: $(date)\" >> {status}; "
+        f"echo FAILED >> {status}{remove}' ERR\n"
+    )
+
+
 # Per-process lock guarding `~/.beak/jobs.json`. Multiple worker threads
 # (status polls, submits, pulls) all read-modify-write this file; without
 # serialization two writers could clobber each other's updates. Module-

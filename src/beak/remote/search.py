@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, Union
 
-from .base import RemoteJobManager
+from .base import RemoteJobManager, job_script_preamble
 
 
 class MMseqsSearch(RemoteJobManager):
@@ -240,57 +240,8 @@ class MMseqsSearch(RemoteJobManager):
             param_str.append(f'{prefix}{param_name} {v}')
         param_str = ' '.join(param_str)
 
-        job_script = f"""#!/bin/bash
-set -e
-
-# Job metadata
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo 'RUNNING' >> {remote_job_path}/status.txt
-
-# Create query database
-mmseqs createdb {remote_query} {remote_job_path}/queryDB --dbtype 1
-
-# Run MMseqs2 search
-mmseqs search \\
-  {remote_job_path}/queryDB \\
-  {db_path} \\
-  {remote_job_path}/resultDB \\
-  {remote_job_path}/tmp \\
-  {param_str} \\
-  2>&1 | tee {remote_job_path}/mmseqs.log
-
-# Convert to m8 format
-mmseqs convertalis \\
-  {remote_job_path}/queryDB \\
-  {db_path} \\
-  {remote_job_path}/resultDB \\
-  {remote_job_path}/results.m8 \\
-  2>&1 | tee -a {remote_job_path}/mmseqs.log
-
-# Also emit per-hit taxonomy when the target is a seqTaxDB. This is a
-# pure format conversion on the existing resultDB (~seconds), so it's
-# safe to always attempt; non-taxonomy DBs just log a message and skip.
-echo "Extracting hit taxonomy (best-effort)..." >> {remote_job_path}/mmseqs.log
-mmseqs convertalis \\
-  {remote_job_path}/queryDB \\
-  {db_path} \\
-  {remote_job_path}/resultDB \\
-  {remote_job_path}/hits_taxonomy.tsv \\
-  --format-output "target,taxid,taxname,taxlineage" \\
-  >> {remote_job_path}/mmseqs.log 2>&1 \\
-  || echo "(target DB has no taxonomy; skipping hits_taxonomy.tsv)" \\
-     >> {remote_job_path}/mmseqs.log
-
-if [ $? -eq 0 ]; then
-    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
-    echo "COMPLETED" >> {remote_job_path}/status.txt
-else
-    echo "Job failed: $(date)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
-fi
-
-rm -rf {remote_job_path}/tmp
-"""
+        job_script = build_search_script(
+            remote_job_path, remote_query, db_path, param_str)
 
         script_path = f"{remote_job_path}/run.sh"
         self.conn.put(
@@ -544,3 +495,63 @@ rm -f {remote_path}/fastaDB*
 
         return m8_file
 
+
+def build_search_script(remote_job_path: str, remote_query: str,
+                        db_path: str, param_str: str) -> str:
+    """The bash script a search job runs on the remote.
+
+    Writes COMPLETED to status.txt only when results.m8 exists, and FAILED
+    on any error (see job_script_preamble). A database MMseqs2 can't
+    search, such as a plain FASTA, used to fail inside `| tee` and still
+    end up COMPLETED with no results.
+    """
+    return f"""#!/bin/bash
+{job_script_preamble(remote_job_path, cleanup=f"{remote_job_path}/tmp")}
+# Job metadata
+echo "Job started: $(date)" > {remote_job_path}/status.txt
+echo 'RUNNING' >> {remote_job_path}/status.txt
+
+# Create query database
+mmseqs createdb {remote_query} {remote_job_path}/queryDB --dbtype 1
+
+# Run MMseqs2 search
+mmseqs search \\
+  {remote_job_path}/queryDB \\
+  {db_path} \\
+  {remote_job_path}/resultDB \\
+  {remote_job_path}/tmp \\
+  {param_str} \\
+  2>&1 | tee {remote_job_path}/mmseqs.log
+
+# Convert to m8 format
+mmseqs convertalis \\
+  {remote_job_path}/queryDB \\
+  {db_path} \\
+  {remote_job_path}/resultDB \\
+  {remote_job_path}/results.m8 \\
+  2>&1 | tee -a {remote_job_path}/mmseqs.log
+
+# Also emit per-hit taxonomy when the target is a seqTaxDB. This is a
+# pure format conversion on the existing resultDB (~seconds), so it's
+# safe to always attempt; non-taxonomy DBs just log a message and skip.
+echo "Extracting hit taxonomy (best-effort)..." >> {remote_job_path}/mmseqs.log
+mmseqs convertalis \\
+  {remote_job_path}/queryDB \\
+  {db_path} \\
+  {remote_job_path}/resultDB \\
+  {remote_job_path}/hits_taxonomy.tsv \\
+  --format-output "target,taxid,taxname,taxlineage" \\
+  >> {remote_job_path}/mmseqs.log 2>&1 \\
+  || echo "(target DB has no taxonomy; skipping hits_taxonomy.tsv)" \\
+     >> {remote_job_path}/mmseqs.log
+
+if [ -f {remote_job_path}/results.m8 ]; then
+    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
+    echo "COMPLETED" >> {remote_job_path}/status.txt
+else
+    echo "Job failed: $(date) (no results.m8)" >> {remote_job_path}/status.txt
+    echo "FAILED" >> {remote_job_path}/status.txt
+fi
+
+rm -rf {remote_job_path}/tmp
+"""
