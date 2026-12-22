@@ -27,7 +27,10 @@ class MMseqsSearch(RemoteJobManager):
     ]
 
     AVAILABLE_DBS = {
-        'bfd': 'bfd-first_non_consensus_sequences.fasta',
+        # AlphaFold's reduced BFD, converted from the shipped FASTA
+        # (`mmseqs createdb bfd-first_non_consensus_sequences.fasta
+        # bfd_reduced`); MMseqs2 can't search the FASTA directly.
+        'bfd': 'bfd_reduced',
         'gtdb': 'GTDB',
         'swissprot': 'swissprot',
         'trembl': 'TrEMBL',

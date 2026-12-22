@@ -113,10 +113,34 @@ def doctor(ctx, json_local, check_af2):
     entries = db_info.get('entries', {})
 
     db_table = Table(title="Databases", border_style=BEAK_BLUE, show_lines=False)
-    db_table.add_column("Database", style="bold")
-    db_table.add_column("Status")
+    db_table.add_column("Database", style="bold", no_wrap=True)
+    db_table.add_column("Status", no_wrap=True)
+    db_table.add_column("Updated", style="dim", no_wrap=True)
+    db_table.add_column("Index", no_wrap=True)
     db_table.add_column("Notes", style="dim")
     db_table.add_column("File", style="dim")
+
+    def _date(ts):
+        import datetime
+        return (datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
+                if ts else "")
+
+    def _index_cell(info):
+        """MMseqs2 precomputed-index status. Without one, every search
+        rebuilds the k-mer index in memory first, which dominates runtime
+        on UniRef-scale databases. Sizes are in `doctor --json` only, to
+        keep the table inside 80 columns."""
+        state = info.get('index')
+        if not info['found'] or state is None:
+            return ""
+        if state == 'present':
+            built = _date(info.get('index_mtime'))
+            if info.get('index_stale'):
+                return f"[yellow]stale {built}[/yellow]"
+            return f"[green]{built}[/green]"
+        if state == 'incomplete':
+            return "[yellow]incomplete[/yellow]"
+        return "[yellow]none[/yellow]"
 
     # Sequence databases, grouped by molecule type. An absent database is
     # rendered dim rather than red — most sites install a subset, so missing
@@ -129,25 +153,28 @@ def doctor(ctx, json_local, check_af2):
             db_table.add_row(
                 f"  {alias}",
                 "[green]OK[/green]" if info['found'] else "[dim]--[/dim]",
+                _date(info.get('db_mtime')) if info['found'] else "",
+                _index_cell(info),
                 "taxonomy" if info.get('has_taxonomy') else "",
                 info['name'],
             )
 
     if not entries and not db_info.get('exists'):
         section_row(db_table, "sequence.protein")
-        db_table.add_row("  MMseqs2", "[red]MISSING[/red]", "",
+        db_table.add_row("  MMseqs2", "[red]MISSING[/red]", "", "", "",
                          "[dim]directory not found[/dim]")
 
     section_row(db_table, "profile")
     try:
         pfam_path = resolve_pfam_path(mgr.conn)
         age_str = get_remote_file_age(mgr.conn, f"{pfam_path}/{PFAM_HMM_FILE}")
-        db_table.add_row("  Pfam-A", "[green]OK[/green]", age_str, pfam_path)
+        db_table.add_row("  Pfam-A", "[green]OK[/green]", "", "", age_str,
+                         pfam_path)
     except FileNotFoundError:
         db_table.add_row(
             "  Pfam-A",
             "[dim]--[/dim]",
-            "",
+            "", "", "",
             "[dim]not installed (beak setup pfam)[/dim]",
         )
 
@@ -162,6 +189,20 @@ def doctor(ctx, json_local, check_af2):
             f"`beak databases` for sizes[/dim]",
             highlight=False,
         )
+        needs_index = sorted(
+            a for a, e in entries.items()
+            if e['found'] and e.get('molecule', 'protein') == 'protein'
+            and (e.get('index') == 'absent' or e.get('index_stale')))
+        if needs_index:
+            example = entries[needs_index[0]]['path']
+            console.print(
+                f"[yellow]No current MMseqs2 index:[/yellow] "
+                f"{', '.join(needs_index)}. Each search rebuilds the index "
+                f"in memory first, which can take most of the run time on "
+                f"large databases.\n[dim]Build one (check free disk first):\n"
+                f"  mmseqs createindex {example} <tmp_dir> --threads N[/dim]",
+                highlight=False,
+            )
 
     if af2 is not None:
         def _mark(good: bool, warn_only: bool = False) -> str:

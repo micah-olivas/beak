@@ -388,6 +388,33 @@ class TestParseDbProbe:
     def test_empty_output(self):
         assert _parse_db_probe("") == {} and _parse_db_probe(None) == {}
 
+    def test_index_fields(self):
+        out = _parse_db_probe(
+            "uniref50\t1\t1\t100\tpresent\t200\t5000\n"
+            "uniref90\t1\t1\t300\tpresent\t200\t9000\n"
+            "bfd\t1\t0\t100\tincomplete\t\t12\n"
+            "pdb\t1\t0\t100\tabsent\t\t\n"
+            "rfam\t0\t0\t\tabsent\t\t\n")
+        assert out['uniref50']['index'] == 'present'
+        assert out['uniref50']['index_mtime'] == 200
+        assert out['uniref50']['index_size'] == 5000
+        assert out['uniref50']['index_stale'] is False
+        # Database refreshed after indexing: the index must be rebuilt.
+        assert out['uniref90']['index_stale'] is True
+        assert out['bfd']['index'] == 'incomplete'
+        assert out['bfd']['index_mtime'] is None
+        # Empty trailing fields survive (rstrip, not strip).
+        assert out['pdb'] == {'found': True, 'has_taxonomy': False,
+                              'db_mtime': 100, 'index': 'absent',
+                              'index_mtime': None, 'index_size': None,
+                              'index_stale': False}
+        assert out['rfam']['db_mtime'] is None
+
+    def test_unknown_index_state_is_not_guessed(self):
+        out = _parse_db_probe("uniref50\t1\t1\t100\tmaybe\t200\t5\n")
+        assert out['uniref50']['index'] is None
+        assert out['uniref50']['index_stale'] is False
+
 
 class _ProbeConn:
     """Records commands so we can assert the probe is one round trip."""
@@ -514,6 +541,31 @@ class TestDoctorDatabaseTable:
                                       'entries': {}})
         assert res.exit_code == 0
         assert 'MISSING' in res.output
+
+    def test_index_status_and_build_hint(self, monkeypatch):
+        entries = _db_entries()
+        entries['uniref90'].update(db_mtime=1_700_000_000, index='absent',
+                                   index_mtime=None, index_size=None,
+                                   index_stale=False)
+        entries['uniref50'] = {
+            'name': 'uniref50', 'path': '/srv/db/uniref50', 'found': True,
+            'has_taxonomy': False, 'molecule': 'protein',
+            'db_mtime': 1_700_000_000, 'index': 'present',
+            'index_mtime': 1_700_100_000, 'index_size': 3 * 1024 ** 3,
+            'index_stale': False}
+        db = {'path': '/srv/db', 'exists': True, 'entries': entries}
+        out = self._run(monkeypatch, db).output
+        import datetime
+        built = datetime.datetime.fromtimestamp(1_700_100_000).strftime('%Y-%m-%d')
+        assert built in out
+        assert 'none' in out
+        # Only the unindexed protein db is named in the hint.
+        assert 'No current MMseqs2 index: uniref90.' in out
+        assert 'mmseqs createindex /srv/db/UniRef90' in out
+
+    def test_no_hint_when_all_indexed(self, monkeypatch):
+        db = {'path': '/srv/db', 'exists': True, 'entries': _db_entries()}
+        assert 'No current MMseqs2 index' not in self._run(monkeypatch, db).output
 
     def test_tools_are_grouped_by_category(self, monkeypatch):
         tools = {
