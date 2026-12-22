@@ -5,7 +5,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict
 
-from .base import RemoteJobManager
+from .base import RemoteJobManager, job_script_preamble
 
 
 # Algorithm definitions: command template, log file, supported output
@@ -244,33 +244,9 @@ class Align(RemoteJobManager):
             filtered_input, output_path, output_format, log_path, align_params
         )
 
-        job_script = f"""#!/bin/bash
-set -e
-
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo 'RUNNING' >> {remote_job_path}/status.txt
-
-# Filter empty sequences
-awk '/^>/ {{if (seq) print header "\\n" seq; header=$0; seq=""; next}} {{seq=seq $0}} END {{if (seq) print header "\\n" seq}}' {remote_input} | \\
-  awk 'BEGIN {{RS=">"; ORS=""}} NR>1 {{split($0,a,"\\n"); seq=""; for(i=2;i<=length(a);i++) seq=seq a[i]; if (length(seq)>0) print ">" $0}}' > {filtered_input}
-
-SEQ_COUNT=$(grep -c '^>' {filtered_input} || echo 0)
-
-if [ "$SEQ_COUNT" -eq 0 ]; then
-    echo "Error: No valid sequences found" | tee -a {log_path}
-    echo "FAILED" >> {remote_job_path}/status.txt
-    exit 1
-fi
-
-# Run {algo_info['name']}
-{align_cmd}
-
-if [ $? -eq 0 ]; then
-    echo "COMPLETED" >> {remote_job_path}/status.txt
-else
-    echo "FAILED" >> {remote_job_path}/status.txt
-fi
-"""
+        job_script = build_align_script(
+            remote_job_path, remote_input, filtered_input, output_path,
+            log_path, algo_info['name'], align_cmd)
 
         script_path = f"{remote_job_path}/run.sh"
         self.conn.put(
@@ -366,3 +342,39 @@ fi
 
 # Backwards compatibility
 ClustalAlign = Align
+
+
+def build_align_script(remote_job_path: str, remote_input: str,
+                       filtered_input: str, output_path: str, log_path: str,
+                       algo_name: str, align_cmd: str) -> str:
+    """The bash script an alignment job runs on the remote.
+
+    Writes COMPLETED to status.txt only when the alignment is non-empty,
+    and FAILED on any error (see job_script_preamble).
+    """
+    return f"""#!/bin/bash
+{job_script_preamble(remote_job_path)}
+echo "Job started: $(date)" > {remote_job_path}/status.txt
+echo 'RUNNING' >> {remote_job_path}/status.txt
+
+# Filter empty sequences
+awk '/^>/ {{if (seq) print header "\\n" seq; header=$0; seq=""; next}} {{seq=seq $0}} END {{if (seq) print header "\\n" seq}}' {remote_input} | \\
+  awk 'BEGIN {{RS=">"; ORS=""}} NR>1 {{split($0,a,"\\n"); seq=""; for(i=2;i<=length(a);i++) seq=seq a[i]; if (length(seq)>0) print ">" $0}}' > {filtered_input}
+
+SEQ_COUNT=$(grep -c '^>' {filtered_input} || echo 0)
+
+if [ "$SEQ_COUNT" -eq 0 ]; then
+    echo "Error: No valid sequences found" | tee -a {log_path}
+    echo "FAILED" >> {remote_job_path}/status.txt
+    exit 1
+fi
+
+# Run {algo_name}
+{align_cmd}
+
+if [ -s {output_path} ]; then
+    echo "COMPLETED" >> {remote_job_path}/status.txt
+else
+    echo "FAILED" >> {remote_job_path}/status.txt
+fi
+"""

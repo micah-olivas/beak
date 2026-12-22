@@ -84,7 +84,7 @@ MMseqs2 searches (`beak search --db <alias>`) resolve a short alias to a databas
 | `uniprotkb`   | UniProtKB       | Full UniProt (Swiss-Prot + TrEMBL)                   | ✓        |
 | `swissprot`   | Swiss-Prot      | Reviewed, manually curated proteins                  | ✓        |
 | `trembl`      | TrEMBL          | Unreviewed, automatically annotated proteins         | ✓        |
-| `bfd`         | BFD             | Big Fantastic Database; metagenomic, remote homologs | —        |
+| `bfd`         | BFD (reduced)   | AlphaFold's reduced BFD; metagenomic, remote homologs | —        |
 | `gtdb`        | GTDB            | Genome Taxonomy Database; bacterial/archaeal genomes | —        |
 | `pdb_seqres`  | PDB seqres      | Sequences of PDB structure entries                   | —        |
 | `nt_rna`      | nt (RNA)        | NCBI nucleotide, RNA subset                          | —        |

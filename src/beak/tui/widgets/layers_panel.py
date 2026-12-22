@@ -1102,6 +1102,17 @@ class LayersPanel(Vertical):
                         # invalidates whatever counted as "aligned" before.
                         s.pop("n_aligned", None)
                         break
+            # keep the alignment settings in the manifest, not only in jobs.json
+            # The job is already running, so a failure here is only a warning.
+            try:
+                self._project.record_job_provenance(target_set, "align", job_id)
+            except Exception as e:  # noqa: BLE001
+                self.app.call_from_thread(
+                    self.notify,
+                    f"Job {job_id} submitted, but its settings weren't saved: {e}",
+                    severity="warning",
+                    timeout=8,
+                )
 
             self.app.call_from_thread(self.refresh_state)
             self.app.call_from_thread(

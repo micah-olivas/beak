@@ -15,6 +15,29 @@ from datetime import datetime
 from typing import Dict, Optional
 
 
+def job_script_preamble(remote_job_path: str, cleanup: str = "") -> str:
+    """Shell lines that make a job script record FAILED on any error.
+
+    `set -e` alone is not enough: beak's scripts pipe tools through
+    `tee`, and without `pipefail` a pipeline's exit status is tee's, so a
+    failed `mmseqs search` read as success. The ERR trap writes FAILED
+    before `set -e` exits, so a crash never leaves status.txt at RUNNING.
+    Commands in an `if` test or an `||` list don't fire the trap, so
+    deliberate best-effort steps (`cmd || echo skipped`) still work.
+
+    `cleanup` is a space-separated list of paths or globs to delete on
+    failure. Scratch such as the MMseqs2 tmp dir can be very large, and the
+    script's own cleanup at the end never runs once `set -e` exits.
+    """
+    remove = f"; rm -rf {cleanup}" if cleanup else ""
+    status = f"{remote_job_path}/status.txt"
+    return (
+        "set -eo pipefail\n"
+        f"trap 'echo \"Job failed: $(date)\" >> {status}; "
+        f"echo FAILED >> {status}{remove}' ERR\n"
+    )
+
+
 # Per-process lock guarding `~/.beak/jobs.json`. Multiple worker threads
 # (status polls, submits, pulls) all read-modify-write this file; without
 # serialization two writers could clobber each other's updates. Module-
@@ -89,24 +112,77 @@ def _parse_load_probe(loadavg_out, nproc_out, mem_out, gpu_out):
     return load
 
 
+INDEX_STATES = frozenset({'present', 'absent', 'incomplete'})
+
+
+def _int_or_none(s: str) -> Optional[int]:
+    s = s.strip()
+    return int(s) if s.isdigit() else None
+
+
 def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
     """Parse the tab-separated database probe emitted by probe_databases().
 
-    Expects one `<alias>\\t<found>\\t<has_taxonomy>` row per alias, where the
-    two flags are "1"/"0". Pure (no I/O) so it is unit-testable. A malformed
-    row is skipped rather than guessed at — a missing alias reads as "not
-    probed" downstream, which is safer than reporting a database as present.
+    Each row is `<alias>\\t<found>\\t<has_taxonomy>`, optionally followed by
+    `\\t<db_mtime>\\t<index>\\t<index_mtime>\\t<index_bytes>`. The two flags
+    are "1"/"0", mtimes are epoch seconds, and `index` is one of
+    INDEX_STATES. Empty numeric fields mean "unknown" and parse to None.
+
+    Pure (no I/O) so it is unit-testable. A malformed row is skipped rather
+    than guessed at — a missing alias reads as "not probed" downstream,
+    which is safer than reporting a database as present.
+
+    `index_stale` is True when the database is newer than its precomputed
+    MMseqs2 index, which then needs rebuilding (`mmseqs createindex`).
     """
     entries = {}
     for line in (stdout or '').splitlines():
-        fields = line.strip().split('\t')
-        if len(fields) != 3:
+        # Only strip the line ending: trailing fields may legitimately be
+        # empty, and strip() would eat their tab separators.
+        fields = line.rstrip('\r\n').split('\t')
+        if len(fields) not in (3, 7):
             continue
-        alias, found, has_tax = fields
-        if not alias:
+        alias, found, has_tax = fields[:3]
+        if not alias.strip():
             continue
-        entries[alias] = {'found': found == '1', 'has_taxonomy': has_tax == '1'}
+        entry = {'found': found == '1', 'has_taxonomy': has_tax == '1'}
+        if len(fields) == 7:
+            db_mtime, index, index_mtime, index_bytes = fields[3:]
+            index = index.strip()
+            entry['db_mtime'] = _int_or_none(db_mtime)
+            entry['index'] = index if index in INDEX_STATES else None
+            entry['index_mtime'] = _int_or_none(index_mtime)
+            entry['index_size'] = _int_or_none(index_bytes)
+            entry['index_stale'] = (
+                entry['index'] == 'present'
+                and entry['db_mtime'] is not None
+                and entry['index_mtime'] is not None
+                and entry['db_mtime'] > entry['index_mtime']
+            )
+        entries[alias.strip()] = entry
     return entries
+
+
+# Shell function run once per alias by probe_databases(): emits one
+# 7-field row for _parse_db_probe(). `mmseqs createindex <db>` writes
+# `<db>.idx` (or `<db>.idx.0`, `.1`, … when split), `<db>.idx.index`, and
+# `<db>.idx.dbtype` last, so the dbtype file marks a finished build and its
+# mtime is the date of indexing. Index files without it are a build in
+# progress or an abandoned one. Sizes come from `stat` on the handful of
+# index files, never `du` on the database directory.
+_DB_PROBE_FN = (
+    '_bkdb() { d=$2; f=0; [ -e "$d" ] && f=1; '
+    't=0; [ -e "${d}_taxonomy" ] && t=1; '
+    'dm=$(stat -c %Y "$d" 2>/dev/null); s=absent; im=; sz=; '
+    'if [ -e "$d.idx.dbtype" ] && [ -e "$d.idx.index" ] '
+    '&& { [ -e "$d.idx" ] || [ -e "$d.idx.0" ]; }; then '
+    's=present; im=$(stat -c %Y "$d.idx.dbtype" 2>/dev/null); '
+    'elif ls -d "$d".idx* >/dev/null 2>&1; then s=incomplete; fi; '
+    'if [ "$s" != absent ]; then '
+    "sz=$(stat -c %s \"$d\".idx* 2>/dev/null | awk '{s+=$1} END {print s}'); fi; "
+    "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "
+    '"$1" "$f" "$t" "$dm" "$s" "$im" "$sz"; }'
+)
 
 
 class RemoteJobManager:
@@ -338,6 +414,12 @@ class RemoteJobManager:
                 'path': f"{self.DB_BASE_PATH}/{name}",
                 'found': False,
                 'has_taxonomy': False,
+                # Filled in by the probe; None means "not probed".
+                'db_mtime': None,
+                'index': None,
+                'index_mtime': None,
+                'index_size': None,
+                'index_stale': None,
                 # MMseqs2 taxonomy needs a `<db>_taxonomy` sidecar, so
                 # taxonomy-capability is a property of the sequence db
                 # rather than a separate category of database.
@@ -355,9 +437,11 @@ class RemoteJobManager:
         walking it, which is why `beak databases` (which does pay that cost)
         is a separate command and `doctor` stays fast.
 
-        Returns {alias: {name, path, found, has_taxonomy, molecule}}. Every
-        alias is present in the result; `found` is False for both "absent"
-        and "probe failed", so a caller never mistakes silence for presence.
+        Returns {alias: {name, path, found, has_taxonomy, molecule, db_mtime,
+        index, index_mtime, index_size, index_stale}}; see _parse_db_probe
+        for the index fields. Every alias is present in the result; `found`
+        is False for both "absent" and "probe failed", so a caller never
+        mistakes silence for presence.
         """
         import shlex
 
@@ -365,15 +449,10 @@ class RemoteJobManager:
         if not entries:
             return entries
 
-        probes = []
+        probes = [_DB_PROBE_FN]
         for alias, info in entries.items():
-            db = shlex.quote(info['path'])
-            tax = shlex.quote(f"{info['path']}_taxonomy")
             probes.append(
-                f"printf '%s\\t%s\\t%s\\n' {shlex.quote(alias)} "
-                f'"$([ -e {db} ] && echo 1 || echo 0)" '
-                f'"$([ -e {tax} ] && echo 1 || echo 0)"'
-            )
+                f"_bkdb {shlex.quote(alias)} {shlex.quote(info['path'])}")
 
         result = self.conn.run('; '.join(probes), hide=True, warn=True)
         for alias, probed in _parse_db_probe(
