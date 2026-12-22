@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Optional, Dict
 
 from .base import RemoteJobManager, job_script_preamble
+from .databases import DATABASES
 
 
 # MMseqs2 lineage rank-code → our column name.
@@ -97,14 +98,8 @@ class MMseqsTaxonomy(RemoteJobManager):
         ('createtsv', 'Generating results'),
     ]
 
-    AVAILABLE_DBS = {
-        'uniref90': 'UniRef90',
-        'uniref100': 'UniRef100',
-        'uniref50': 'uniref50',
-        'uniprotkb': 'UniProtKB',
-        'swissprot': 'swissprot',
-        'trembl': 'TrEMBL',
-    }
+    AVAILABLE_DBS = {alias: db.file for alias, db in DATABASES.items()
+                     if db.taxonomy}
 
     def list_databases(self) -> pd.DataFrame:
         """List available taxonomy databases on the remote server"""

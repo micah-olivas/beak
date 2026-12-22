@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Optional, Dict, Union
 
 from .base import RemoteJobManager, job_script_preamble
+from .databases import DATABASES
 
 
 class MMseqsSearch(RemoteJobManager):
@@ -26,28 +27,13 @@ class MMseqsSearch(RemoteJobManager):
         ('convertalis',               'Formatting results'),
     ]
 
-    AVAILABLE_DBS = {
-        # AlphaFold's reduced BFD, converted from the shipped FASTA
-        # (`mmseqs createdb bfd-first_non_consensus_sequences.fasta
-        # bfd_reduced`); MMseqs2 can't search the FASTA directly.
-        'bfd': 'bfd_reduced',
-        'gtdb': 'GTDB',
-        'swissprot': 'swissprot',
-        'trembl': 'TrEMBL',
-        'uniprotkb': 'UniProtKB',
-        'uniref100': 'UniRef100',
-        'uniref90': 'UniRef90',
-        'uniref50': 'uniref50',
-        'nt_rna': 'nt_rna_2023_02_23_clust_seq_id_90_cov_80_rep_seq.fasta',
-        'pdb_seqres': 'pdb_seqres_2022_09_28.fasta',
-        'rfam': 'rfam_14_9_clust_seq_id_90_cov_80_rep_seq.fasta',
-        'rnacentral': 'rnacentral_active_seq_id_90_cov_80_linclust.fasta',
-    }
+    AVAILABLE_DBS = {alias: db.file for alias, db in DATABASES.items()}
 
     # Nucleotide rather than protein sequences. Split out so `doctor` can
     # group them separately — searching a protein target against these
     # needs translated search, not the usual protein-vs-protein path.
-    NUCLEOTIDE_DBS = frozenset({'nt_rna', 'rfam', 'rnacentral'})
+    NUCLEOTIDE_DBS = frozenset(
+        alias for alias, db in DATABASES.items() if db.molecule == 'nucleotide')
 
     # Each preset targets a specific homolog-set use case for BEAK's
     # downstream alignment + conservation chain. Sensitivity floors and
