@@ -1,0 +1,34 @@
+site_name: BEAK
+site_description: Biophysical and Evolutionary Analysis Kit
+site_url: https://micah-olivas.github.io/beak/
+repo_url: https://github.com/micah-olivas/beak
+repo_name: micah-olivas/beak
+edit_uri: edit/main/docs/
+theme:
+  name: material
+  features: [navigation.sections, content.code.copy, content.action.edit]
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      toggle: {icon: material/weather-sunny, name: Light mode}
+markdown_extensions:
+  - admonition
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight
+  - pymdownx.superfences
+hooks: [docs/hooks.py]
+exclude_docs: |
+  hooks.py
+  requirements.txt
+  __pycache__/
+validation:
+  anchors: warn
+nav:
+  - Home: index.md
+  - Databases: databases.md
