@@ -68,7 +68,6 @@ class BeakSession:
         self._taxonomy = None
         self._align = None
         self._embeddings = None
-        self._pipeline = None
         self._hmmer = None
 
     @property
@@ -109,12 +108,16 @@ class BeakSession:
 
     @property
     def pipeline(self):
-        """Pipeline orchestration manager"""
-        if self._pipeline is None:
-            from .pipeline import Pipeline
-            self._pipeline = Pipeline(connection=self._conn,
-                                       remote_job_dir=self._remote_job_dir)
-        return self._pipeline
+        """A new, empty Pipeline on every access.
+
+        Pipeline keeps its steps on the instance, so a cached one would
+        stack a second ``bk.pipeline.search(...).align()`` chain on top of
+        the first. Build and execute a chain in one expression, or keep a
+        reference: ``p = bk.pipeline; p.search(...); p.align(); p.execute()``.
+        """
+        from .pipeline import Pipeline
+        return Pipeline(connection=self._conn,
+                        remote_job_dir=self._remote_job_dir)
 
     @property
     def hmmer(self):
