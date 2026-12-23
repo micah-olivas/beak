@@ -1,6 +1,6 @@
 # BEAK
 
-BEAK (Biophysical and Evolutionary Analysis Kit) is a Python toolkit for interpreting protein perturbation experiments in the context of sequence, structure, and environment.
+BEAK (Biophysical and Evolutionary Analysis Kit) is a toolkit to harmonize experimental measurements of proteins with evolutionary, structural, and environmental context.
 
 Searches, alignments, and embeddings run on a remote server over SSH. Results are stored locally in a project, keyed to the residue numbering of one target protein.
 
@@ -46,4 +46,8 @@ beak results <job_id>
 
 ## More documentation
 
-Remote setup, the Python API, and pipelines are covered in the [README](https://github.com/micah-olivas/beak#readme). [AGENTS.md](https://github.com/micah-olivas/beak/blob/main/AGENTS.md) describes scripted and agent use.
+- [Server setup](setup.md): connecting to a server, and what it needs
+- [Command line](command-line.md): projects, jobs, and search presets
+- [Databases](databases.md): choosing, installing, and indexing databases
+- [Python API](python.md): jobs and pipelines from Python
+- [AGENTS.md](https://github.com/micah-olivas/beak/blob/main/AGENTS.md): using BEAK with an AI agent
