@@ -34,4 +34,5 @@ nav:
   - Server setup: setup.md
   - Command line: command-line.md
   - Databases: databases.md
+  - Experimental data: experimental-data.md
   - Python API: python.md
