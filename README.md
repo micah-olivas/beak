@@ -12,6 +12,8 @@ A Python toolkit for interpreting protein perturbation experiments in the contex
 
 ---
 
+**Documentation:** https://micah-olivas.github.io/beak/
+
 ## Overview
 
 BEAK aligns experimental measurements of proteins to underlying sequence features, allowing joint comparisons against structural, evolutionary, and environmental information.
@@ -74,24 +76,7 @@ Tools expected on the remote:
 
 ### Search databases
 
-MMseqs2 searches (`beak search --db <alias>`) resolve a short alias to a database on the remote. Which of these are present depends on the server. `beak doctor` reports availability and disk usage, and `MMseqsSearch(...).list_databases()` lists them programmatically.
-
-| Alias         | Database        | Contents                                             | Taxonomy |
-| ------------- | --------------- | ---------------------------------------------------- | -------- |
-| `uniref90`    | UniRef90        | UniProt clustered at 90% identity (default choice)   | ✓        |
-| `uniref50`    | UniRef50        | UniProt clustered at 50% identity (broader, smaller) | ✓        |
-| `uniref100`   | UniRef100       | UniProt clustered at 100% identity                   | ✓        |
-| `uniprotkb`   | UniProtKB       | Full UniProt (Swiss-Prot + TrEMBL)                   | ✓        |
-| `swissprot`   | Swiss-Prot      | Reviewed, manually curated proteins                  | ✓        |
-| `trembl`      | TrEMBL          | Unreviewed, automatically annotated proteins         | ✓        |
-| `bfd`         | BFD (reduced)   | AlphaFold's reduced BFD; metagenomic, remote homologs | —        |
-| `gtdb`        | GTDB            | Genome Taxonomy Database; bacterial/archaeal genomes | —        |
-| `pdb_seqres`  | PDB seqres      | Sequences of PDB structure entries                   | —        |
-| `nt_rna`      | nt (RNA)        | NCBI nucleotide, RNA subset                          | —        |
-| `rfam`        | Rfam            | RNA family reference sequences                       | —        |
-| `rnacentral`  | RNAcentral      | Non-coding RNA sequences                             | —        |
-
-The **Taxonomy** column marks databases usable with `beak taxonomy --db <alias>` for MMseqs2 LCA assignment. Only the UniProt-derived protein databases carry the taxonomy annotations LCA needs. Any alias can also be given as a full remote path to a database not listed here.
+`beak search --db <alias>` resolves a short alias such as `uniref90` to a database on the remote. The [Databases page](https://micah-olivas.github.io/beak/databases/) lists every supported alias, with build and indexing instructions.
 
 Optional remote setup, for `beak pfam`:
 
@@ -119,7 +104,7 @@ src/beak/
 ├── embeddings.py   # embedding loaders + PCA cache
 ├── temperature.py  # organism → growth-temperature annotation (Enqvist dataset)
 ├── sequence.py     # FASTA parsing, sequence properties
-├── config.py       # ~/.config/beak/config.toml read/write
+├── config.py       # ~/.beak/config.toml read/write
 └── datasets/       # auto-downloaded reference data
 ```
 
