@@ -131,7 +131,7 @@ def doctor(ctx, json_local, check_af2):
         on UniRef-scale databases. Sizes are in `doctor --json` only, to
         keep the table inside 80 columns."""
         state = info.get('index')
-        if not info['found'] or state is None:
+        if not info['found'] or state is None or info.get('usable') is False:
             return ""
         if state == 'present':
             built = _date(info.get('index_mtime'))
@@ -141,6 +141,13 @@ def doctor(ctx, json_local, check_af2):
         if state == 'incomplete':
             return "[yellow]incomplete[/yellow]"
         return "[yellow]none[/yellow]"
+
+    def _status_cell(info):
+        if not info['found']:
+            return "[dim]--[/dim]"
+        if info.get('usable') is False:
+            return f"[yellow]{info.get('state') or 'unknown'}[/yellow]"
+        return "[green]OK[/green]"
 
     # Sequence databases, grouped by molecule type. An absent database is
     # rendered dim rather than red — most sites install a subset, so missing
@@ -152,7 +159,7 @@ def doctor(ctx, json_local, check_af2):
         for alias, info in group:
             db_table.add_row(
                 f"  {alias}",
-                "[green]OK[/green]" if info['found'] else "[dim]--[/dim]",
+                _status_cell(info),
                 _date(info.get('db_mtime')) if info['found'] else "",
                 _index_cell(info),
                 "taxonomy" if info.get('has_taxonomy') else "",
@@ -189,9 +196,28 @@ def doctor(ctx, json_local, check_af2):
             f"`beak databases` for sizes[/dim]",
             highlight=False,
         )
+        by_state = {}
+        for alias, e in sorted(entries.items()):
+            if e['found'] and e.get('usable') is False:
+                by_state.setdefault(e.get('state') or 'unknown', []).append(alias)
+        if by_state:
+            fixes = {
+                'fasta': "FASTA, convert with `mmseqs createdb`",
+                'incomplete': "unfinished build, install again",
+                'empty': "no sequences, install again",
+            }
+            lines = [f"  {', '.join(a)}: {fixes.get(s, 'state not recognized')}"
+                     for s, a in by_state.items()]
+            console.print(
+                "[yellow]MMseqs2 can't search these databases:[/yellow]\n"
+                + "\n".join(lines)
+                + "\n[dim]  https://micah-olivas.github.io/beak/databases/[/dim]",
+                highlight=False,
+            )
         needs_index = sorted(
             a for a, e in entries.items()
-            if e['found'] and e.get('molecule', 'protein') == 'protein'
+            if e['found'] and e.get('usable') is not False
+            and e.get('molecule', 'protein') == 'protein'
             and (e.get('index') == 'absent' or e.get('index_stale')))
         if needs_index:
             example = entries[needs_index[0]]['path']
