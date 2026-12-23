@@ -5,7 +5,7 @@
 
 **B**iophysical and **E**volutionary **A**nalysis **K**it
 
-A toolkit for interpreting experimental protein measurements in the context of evolution, structure, and environment.
+A toolkit to harmonize experimental measurements of proteins with evolutionary, structural, and environmental context.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)

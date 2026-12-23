@@ -1,6 +1,6 @@
 # BEAK
 
-BEAK (Biophysical and Evolutionary Analysis Kit) is a toolkit for interpreting experimental protein measurements in the context of evolution, structure, and environment.
+BEAK (Biophysical and Evolutionary Analysis Kit) is a toolkit to harmonize experimental measurements of proteins with evolutionary, structural, and environmental context.
 
 Searches, alignments, and embeddings run on a remote server over SSH. Results are stored locally in a project, keyed to the residue numbering of one target protein.
 
