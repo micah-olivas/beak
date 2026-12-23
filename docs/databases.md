@@ -41,14 +41,21 @@ For scale, these are the sequence counts in recent releases:
 ## Checking what is installed
 
 ```bash
-beak doctor        # presence, date, index, and taxonomy
+beak doctor        # status, date, index, and taxonomy
 beak databases     # file sizes
 ```
 
-!!! warning "`OK` means the file exists"
-    `beak doctor` doesn't check that MMseqs2 can read the database. A FASTA or an unfinished download also shows `OK`.
+The Status column in `beak doctor` shows:
 
-A usable database has a `.dbtype` file and a non-empty `.index` file beside it. On the server:
+| Status | Meaning |
+| --- | --- |
+| `OK` | MMseqs2 has the files it needs to search the database |
+| `fasta` | Not converted yet; see [Databases distributed as FASTA](#databases-distributed-as-fasta) |
+| `incomplete` | The download or conversion didn't finish; install it again |
+| `empty` | The database has no sequences; install it again |
+| `--` | Not installed |
+
+The check looks for a `.dbtype` file and a non-empty `.index` file beside the database. It doesn't run a search. To check by hand on the server:
 
 ```bash
 cd /srv/protein_sequence_databases
