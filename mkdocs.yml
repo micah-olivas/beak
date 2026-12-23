@@ -1,5 +1,5 @@
 site_name: BEAK
-site_description: Python toolkit for interpreting protein sequence and structure alongside experimental data
+site_description: A toolkit for interpreting experimental protein measurements in the context of evolution, structure, and environment
 site_url: https://micah-olivas.github.io/beak/
 repo_url: https://github.com/micah-olivas/beak
 repo_name: micah-olivas/beak

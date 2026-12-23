@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "beak"
 version = "0.1.0"
-description = "Python toolkit for interpreting protein sequence and structure alongside experimental data"
+description = "A toolkit for interpreting experimental protein measurements in the context of evolution, structure, and environment"
 authors = [{name = "Micah Olivas", email = "micah5051olivas@gmail.com"}]
 license = {text = "MIT"}
 readme = "README.md"

@@ -5,7 +5,7 @@
 
 **B**iophysical and **E**volutionary **A**nalysis **K**it
 
-Python toolkit for interpreting protein sequence and structure alongside experimental data.
+A toolkit for interpreting experimental protein measurements in the context of evolution, structure, and environment.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
@@ -14,7 +14,7 @@ Python toolkit for interpreting protein sequence and structure alongside experim
 
 ## Overview
 
-BEAK collects what is known about each residue of a protein: conservation, homologs and their taxonomy, growth temperature, and structure. Everything is numbered by the protein's own sequence, so it can be compared with experimental measurements.
+BEAK collects what is known about each residue of a protein: conservation, homologs and their taxonomy, growth temperature, and structure. Everything is numbered by the protein's own sequence, so measurements at a given position can be matched to it. Importing experimental data into a project is planned but not available yet.
 
 Homology searches, alignments, and ESM embeddings run on a remote server over SSH. Everyone using the server gets the same tools, databases, and search presets without installing them locally.
 
