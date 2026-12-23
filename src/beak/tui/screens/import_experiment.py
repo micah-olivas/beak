@@ -4,18 +4,16 @@ Two-stage flow:
     1. Enter the CSV path and click `Preview`.
     2. The first 5 rows render in a DataTable. The pos/pert column
        dropdowns are populated from the actual header. Numeric columns
-       get auto-suggested as property columns. Hit `Import` to copy.
+       get auto-suggested as property columns. Hit `Import` to import.
 
-The CSV is copied to `experiments/<name>/raw.csv` and the manifest
-gets a new `[[experiments]]` entry. Re-import with the same name
-overwrites idempotently.
+The import itself is `project/experiments.py`, shared with
+`beak project import`. Re-import with the same name overwrites.
 """
 
-import shutil
-from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from textual import work
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -53,7 +51,7 @@ class ImportExperimentModal(ModalScreen[Optional[str]]):
                 f"[bold]Import experiment · {self._project.name}[/bold]",
                 id="modal-title",
             )
-            yield Label("[dim]CSV with one row per (position, perturbation)[/dim]")
+            yield Label("[dim]One row per protein: a mutation, sequence, or UniProt accession[/dim]")
             yield Label("")
 
             yield Label("CSV file path")
@@ -68,10 +66,10 @@ class ImportExperimentModal(ModalScreen[Optional[str]]):
             yield Label("Experiment name")
             yield Input(placeholder="e.g. dms_round1", id="exp-name")
 
-            yield Label("Position column")
+            yield Label("Position column (only if separate from the mutation)")
             yield Select([("(preview first)", "")], value="", id="pos-select",
                          allow_blank=True)
-            yield Label("Perturbation column")
+            yield Label("Mutation column")
             yield Select([("(preview first)", "")], value="", id="pert-select",
                          allow_blank=True)
             yield Label("Property columns (comma-separated)")
@@ -128,22 +126,19 @@ class ImportExperimentModal(ModalScreen[Optional[str]]):
         pert_sel = self.query_one("#pert-select", Select)
         pos_sel.set_options(opts)
         pert_sel.set_options(opts)
-        # Auto-detect common column names.
-        for cand in ("pos", "position", "Position", "site"):
-            if cand in columns:
-                pos_sel.value = cand
-                break
-        for cand in ("sub", "perturbation", "mut", "mutation", "AA"):
-            if cand in columns:
-                pert_sel.value = cand
-                break
+        from ...project.experiments import detect_columns, error_columns
+        roles = detect_columns(columns)
+        if "position" in roles:
+            pos_sel.value = roles["position"]
+        if "mutation" in roles:
+            pert_sel.value = roles["mutation"]
 
-        # Auto-fill property columns from numeric dtypes.
-        try:
-            numeric_cols = list(df.select_dtypes(include="number").columns)
-            self.query_one("#prop-cols", Input).value = ",".join(numeric_cols)
-        except Exception:
-            pass
+        # Suggest the numeric columns that aren't positions, replicates or errors.
+        numeric = [c for c in df.select_dtypes(include="number").columns
+                   if c not in roles.values()]
+        errors = {column for column, _ in error_columns(columns, numeric).values()}
+        self.query_one("#prop-cols", Input).value = ",".join(
+            c for c in numeric if c not in errors)
 
         self._set_status(f"[green]Loaded {len(columns)} columns from {path.name}[/green]")
 
@@ -152,8 +147,13 @@ class ImportExperimentModal(ModalScreen[Optional[str]]):
     def _do_import(self) -> None:
         path = Path(self.query_one("#csv-path", Input).value.strip()).expanduser()
         name = self.query_one("#exp-name", Input).value.strip()
-        pos_col = str(self.query_one("#pos-select", Select).value or "")
-        pert_col = str(self.query_one("#pert-select", Select).value or "")
+        # An unset Select holds a sentinel object, or "" before the preview.
+        chosen = {
+            role: value for role, value in (
+                ("position", self.query_one("#pos-select", Select).value),
+                ("mutation", self.query_one("#pert-select", Select).value),
+            ) if isinstance(value, str) and value
+        }
         prop_cols = [
             c.strip() for c in self.query_one("#prop-cols", Input).value.split(",")
             if c.strip()
@@ -165,44 +165,33 @@ class ImportExperimentModal(ModalScreen[Optional[str]]):
         if not name:
             self._set_status("[red]Experiment name is required.[/red]")
             return
-        if not pos_col or not pert_col:
-            self._set_status("[red]Pick position + perturbation columns first (Preview).[/red]")
+        if not self._columns:
+            self._set_status("[red]Preview the file first.[/red]")
             return
+        self._set_status("[dim]Importing…[/dim]")
+        self._run_import(path, name, prop_cols, chosen)
 
-        # Validate that the selected columns exist in the actual file.
-        if self._columns:
-            missing = [c for c in (pos_col, pert_col, *prop_cols) if c not in self._columns]
-            if missing:
-                self._set_status(
-                    f"[red]Columns not in CSV: {', '.join(missing)}[/red]"
-                )
-                return
-
+    @work(thread=True, exclusive=True, group="experiment-import")
+    def _run_import(self, path: Path, name: str, prop_cols: List[str],
+                    chosen: dict) -> None:
+        """Off the UI thread, since accessions are looked up on UniProt."""
         try:
-            dest_dir = self._project.path / "experiments" / name
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / "raw.csv"
-            shutil.copy2(path, dest)
-
-            with self._project.mutate() as manifest:
-                exps = manifest.setdefault("experiments", [])
-                exps[:] = [
-                    e for e in exps
-                    if not (isinstance(e, dict) and e.get("name") == name)
-                ]
-                exps.append({
-                    "name": name,
-                    "file": f"experiments/{name}/raw.csv",
-                    "position_col": pos_col,
-                    "perturbation_col": pert_col,
-                    "property_cols": prop_cols,
-                    "imported_at": datetime.now(),
-                })
+            self._project.import_experiment(path, name, prop_cols, columns=chosen)
         except Exception as e:  # noqa: BLE001
-            self._set_status(f"[red]Import failed: {e}[/red]")
+            self.app.call_from_thread(self._show_error, str(e))
             return
+        self.app.call_from_thread(self._finish, name)
 
-        self.dismiss(name)
+    def _finish(self, name: str) -> None:
+        if self.is_attached:
+            self.dismiss(name)
+
+    def _show_error(self, message: str) -> None:
+        from rich.text import Text
+        try:
+            self.query_one("#status-line", Label).update(Text(message, style="red"))
+        except Exception:  # noqa: BLE001 - the modal may be closed by now
+            pass
 
     def _set_status(self, msg: str) -> None:
         self.query_one("#status-line", Label).update(msg)
