@@ -31,4 +31,7 @@ validation:
   anchors: warn
 nav:
   - Home: index.md
+  - Server setup: setup.md
+  - Command line: command-line.md
   - Databases: databases.md
+  - Python API: python.md

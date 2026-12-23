@@ -46,4 +46,8 @@ beak results <job_id>
 
 ## More documentation
 
-Remote setup, the Python API, and pipelines are covered in the [README](https://github.com/micah-olivas/beak#readme). [AGENTS.md](https://github.com/micah-olivas/beak/blob/main/AGENTS.md) describes scripted and agent use.
+- [Server setup](setup.md): connecting to a server, and what it needs
+- [Command line](command-line.md): projects, jobs, and search presets
+- [Databases](databases.md): choosing, installing, and indexing databases
+- [Python API](python.md): jobs and pipelines from Python
+- [AGENTS.md](https://github.com/micah-olivas/beak/blob/main/AGENTS.md): using BEAK with an AI agent
