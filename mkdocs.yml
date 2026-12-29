@@ -1,5 +1,5 @@
 site_name: BEAK
-site_description: Biophysical and Evolutionary Analysis Kit
+site_description: A toolkit to harmonize experimental measurements of proteins with evolutionary, structural, and environmental context
 site_url: https://micah-olivas.github.io/beak/
 repo_url: https://github.com/micah-olivas/beak
 repo_name: micah-olivas/beak
@@ -31,4 +31,7 @@ validation:
   anchors: warn
 nav:
   - Home: index.md
+  - Server setup: setup.md
+  - Command line: command-line.md
   - Databases: databases.md
+  - Python API: python.md
