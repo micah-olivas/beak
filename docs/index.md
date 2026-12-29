@@ -49,5 +49,6 @@ beak results <job_id>
 - [Server setup](setup.md): connecting to a server, and what it needs
 - [Command line](command-line.md): projects, jobs, and search presets
 - [Databases](databases.md): choosing, installing, and indexing databases
+- [Experimental data](experimental-data.md): importing your measurements
 - [Python API](python.md): jobs and pipelines from Python
 - [AGENTS.md](https://github.com/micah-olivas/beak/blob/main/AGENTS.md): using BEAK with an AI agent

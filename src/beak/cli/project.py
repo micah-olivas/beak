@@ -191,6 +191,91 @@ def project_status(ctx, name, json_local):
     console.print(f"\n[dim]Total on disk: {_human_size(proj.disk_usage())}[/dim]\n")
 
 
+def _pairs(ctx, param, items):
+    """Parse repeated KEY=VALUE options into a dict."""
+    pairs = {}
+    for item in items:
+        key, sep, value = item.partition('=')
+        if not (sep and key.strip() and value.strip()):
+            raise click.BadParameter(f"'{item}' should look like KEY=VALUE")
+        pairs[key.strip()] = value.strip()
+    return pairs
+
+
+@project.command('import')
+@click.argument('project_name', metavar='PROJECT')
+@click.argument('csv_file', type=click.Path(exists=True, dir_okay=False))
+@click.option('--values', required=True,
+              help='Columns holding measurements, separated by commas.')
+@click.option('--experiment', default=None,
+              help='Experiment name (default: the file name).')
+@click.option('--unit', 'units', multiple=True, callback=_pairs, metavar='COLUMN=UNIT',
+              help='Unit of a measurement column. Repeatable.')
+@click.option('--condition', 'conditions', multiple=True, callback=_pairs,
+              metavar='KEY=VALUE',
+              help='Condition shared by the whole experiment. Repeatable.')
+@click.option('--column', 'columns', multiple=True, callback=_pairs, metavar='ROLE=COLUMN',
+              help='Name a column that isn\'t detected. Roles: mutation, position, '
+                   'sequence, accession, parent, name, replicate. Repeatable.')
+@click.option('--construct', default='', help='Tag or construct used, e.g. "N-terminal His6".')
+@click.option('--notes', default='', help='Free-text notes.')
+@click.option('--offset', type=int, default=0,
+              help='Added to positions in the file to match the parent sequence.')
+@click.option('--dry-run', is_flag=True, help='Check the file without importing it.')
+@click.option('--json', 'json_local', is_flag=True,
+              help='Emit the import summary as a JSON object on stdout.')
+@click.pass_context
+def project_import(ctx, project_name, csv_file, values, experiment, units, conditions,
+                   columns, construct, notes, offset, dry_run, json_local):
+    """Import measurements from a CSV file.
+
+    Each row describes a protein by its mutations (A123G or A123G/L45F), full
+    sequence, or UniProt accession. An experiment with the same name is
+    replaced.
+    """
+    import re
+    from pathlib import Path
+    from ..project import BeakProject, BeakProjectError
+    from ..project.experiments import COLUMN_NAMES
+    from .theme import get_console
+    from ._common import json_mode, emit_json
+
+    bad = sorted(set(columns) - set(COLUMN_NAMES))
+    if bad:
+        raise click.BadParameter(f"unknown role '{bad[0]}'. Use one of: "
+                                 f"{', '.join(COLUMN_NAMES)}", param_hint='--column')
+    if experiment is None:
+        experiment = re.sub(r'[^A-Za-z0-9_-]+', '_', Path(csv_file).stem).strip('_')
+    try:
+        summary = BeakProject.load(project_name).import_experiment(
+            csv_file, experiment, [v.strip() for v in values.split(',') if v.strip()],
+            columns=columns, units=units, conditions=conditions, construct=construct,
+            notes=notes, offset=offset, dry_run=dry_run)
+    except BeakProjectError as e:
+        raise click.ClickException(str(e))
+
+    if json_mode(ctx, json_local):
+        emit_json(summary)
+        return
+
+    console = get_console()
+    verb = ('Would import' if dry_run else
+            'Replaced' if summary['replaced'] else 'Imported')
+    console.print(f"\n[brand]{verb} '{experiment}'[/brand]")
+    console.print(f"  Measurements  {summary['n_measurements']:,}")
+    console.print(f"  Sequences     {summary['n_sequences']:,} "
+                  f"({summary['n_new_sequences']:,} new to this project)")
+    for kind, n in summary['kinds'].items():
+        console.print(f"    {kind:14s}{n:,}")
+    if summary['errors']:
+        console.print(f"  Error columns {', '.join(summary['errors'].values())}", markup=False)
+    if summary['context_columns']:
+        console.print(f"  Also kept     {', '.join(summary['context_columns'])}", markup=False)
+    if summary['rows_skipped']:
+        console.print(f"  Skipped       {summary['rows_skipped']:,} rows with no values")
+    console.print()
+
+
 def _project_summary(proj) -> dict:
     """One project's JSON summary for `project list --json`."""
     m = proj.manifest()

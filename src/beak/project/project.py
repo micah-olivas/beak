@@ -1050,6 +1050,23 @@ class BeakProject:
             return 0
         return sum(p.stat().st_size for p in self.path.rglob("*") if p.is_file())
 
+    # ---- experiments ----
+
+    def import_experiment(self, csv_path, name: str, values, **options) -> dict:
+        """Import measurements from a CSV. See `experiments.import_experiment`."""
+        from .experiments import import_experiment
+        return import_experiment(self, csv_path, name, values, **options)
+
+    def library(self):
+        """DataFrame of the project's unique sequences."""
+        from .experiments import load_library
+        return load_library(self)
+
+    def measurements(self, *names: str):
+        """DataFrame of measurements, from all experiments unless named."""
+        from .experiments import load_measurements
+        return load_measurements(self, names or None)
+
     def disk_usage_by_layer(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
         for sub in sorted(self.path.iterdir()):

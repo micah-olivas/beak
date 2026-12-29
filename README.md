@@ -14,7 +14,7 @@ A toolkit to harmonize experimental measurements of proteins with evolutionary, 
 
 ## Overview
 
-BEAK collects what is known about each residue of a protein: conservation, homologs and their taxonomy, growth temperature, and structure. Everything is numbered by the protein's own sequence, so measurements at a given position can be matched to it. Importing experimental data into a project is planned but not available yet.
+BEAK collects what is known about each residue of a protein: conservation, homologs and their taxonomy, growth temperature, and structure. Everything is numbered by the protein's own sequence, so measurements at a given position can be matched to it. Measurements can be imported from a CSV.
 
 Homology searches, alignments, and ESM embeddings run on a remote server over SSH. Everyone using the server gets the same tools, databases, and search presets without installing them locally.
 
@@ -52,6 +52,7 @@ beak results <job_id>
 - [Server setup](https://micah-olivas.github.io/beak/setup/)
 - [Command line](https://micah-olivas.github.io/beak/command-line/)
 - [Databases](https://micah-olivas.github.io/beak/databases/)
+- [Experimental data](https://micah-olivas.github.io/beak/experimental-data/)
 - [Python API](https://micah-olivas.github.io/beak/python/)
 - [Tutorial notebooks](tutorials/)
 - [Using BEAK with an AI agent](AGENTS.md)

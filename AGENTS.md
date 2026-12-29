@@ -186,6 +186,7 @@ Fetch       beak results <id> --json   # JSON of downloaded result paths
 
 Projects    beak project init <name> (--uniprot <id> | --sequence <fa>) --json
             beak project list --json   # array of project summaries
+            beak project import <name> <csv> --values <cols> --json   # --dry-run checks the file only
             beak project status <name> --json   # target + per-layer state + sizes
 
 Avoid       beak ui, --watch, --follow, beak config init   # interactive / never-return
