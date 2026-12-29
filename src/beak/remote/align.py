@@ -95,17 +95,22 @@ def _build_mafft_cmd(input_path, output_path, output_format, log_path, params):
 
 
 def _build_muscle_cmd(input_path, output_path, output_format, log_path, params):
-    """Build MUSCLE command string.
+    """Build MUSCLE command string for version 3 or 5.
 
-    `-verbose` makes MUSCLE 5 emit per-iteration progress so the modal
-    can render stage state; without it MUSCLE prints only a banner +
-    final summary, leaving the log static for hours during big aligns.
+    The two versions name their input and output options differently, so the
+    script checks which one the server has. Other parameters are passed on
+    unchanged and must suit that version.
+
+    `-verbose` makes MUSCLE 5 report each iteration, which the job-status
+    modal shows as progress. Version 3 reports progress without it.
     """
-    parts = [f'muscle -verbose -align {input_path} -output {output_path}']
-    for k, v in params.items():
-        parts.append(f'-{k.replace("_", "-")} {v}')
-    parts.append(f'2>&1 | tee {log_path}')
-    return ' \\\n  '.join(parts)
+    extra = ''.join(f' -{k.replace("_", "-")} {v}' for k, v in params.items())
+    return (
+        'case "$(muscle -version 2>&1 < /dev/null)" in\n'
+        f'  *"MUSCLE v3"*) muscle -in {input_path} -out {output_path}{extra} ;;\n'
+        f'  *) muscle -verbose -align {input_path} -output {output_path}{extra} ;;\n'
+        f'esac 2>&1 | tee {log_path}'
+    )
 
 
 _CMD_BUILDERS = {

@@ -6,6 +6,18 @@ from typing import Optional, Dict, List
 from .base import RemoteJobManager, job_script_preamble
 
 
+def container_python(model: str) -> str:
+    """Path of the Python inside the container that can load `model`.
+
+    ESM-C and ESM3 use EvolutionaryScale's `esm` package, which has its own
+    venv because its name collides with fair-esm's `esm`.
+    """
+    name = model.lower()
+    if name.startswith(("esmc_", "esm3_")) or "/esmc" in name or "/esm3" in name:
+        return "/opt/esmc-venv/bin/python"
+    return "python"
+
+
 class ESMEmbeddings(RemoteJobManager):
     """ESM protein language model embeddings via Docker"""
 
@@ -600,14 +612,6 @@ class ESMEmbeddings(RemoteJobManager):
         mean_flag = "--include-mean" if include_mean else ""
         tok_flag = "--include-per-tok" if include_per_tok else ""
 
-        # ESM-C uses EvolutionaryScale's `esm` SDK, which lives in a
-        # separate venv inside the container so it doesn't collide
-        # with fair-esm's `esm` import. Dispatch the right Python.
-        if model.startswith("esmc_") or "/esmc" in model.lower():
-            container_python = "/opt/esmc-venv/bin/python"
-        else:
-            container_python = "python"
-
         # The `|| EXIT_CODE=` keeps the ERR trap from firing on a failed
         # exec, so the script can record the exit code before it stops.
         script = f"""#!/bin/bash
@@ -635,7 +639,7 @@ if [ "$READY" != "true" ]; then
 fi
 
 EXIT_CODE=0
-docker compose --project-name {project_name} exec -T embeddings {container_python} /app/generate_embeddings.py \\
+docker compose --project-name {project_name} exec -T embeddings {container_python(model)} /app/generate_embeddings.py \\
   --input {remote_input} \\
   --output {output_dir} \\
   --model {model} \\
@@ -644,6 +648,10 @@ docker compose --project-name {project_name} exec -T embeddings {container_pytho
   {tok_flag} \\
   --gpu {gpu_id} \\
   2>&1 | tee {remote_job_path}/esm.log || EXIT_CODE=${{PIPESTATUS[0]}}
+
+# The container runs as root; hand its files over even after a failure.
+docker compose --project-name {project_name} exec -T embeddings \\
+  chown -hR "$(id -u):$(id -g)" {output_dir} || true
 
 if [ "$EXIT_CODE" -eq 0 ]; then
     record_end COMPLETED

@@ -74,38 +74,67 @@ def generate_search_commands(step, step_dir, input_file, output_name, remote_pat
     ]
 
 
+# Runs on the server, so it uses only the standard library.
+_FILTER_SCRIPT = '''
+import re
+
+
+def read_fasta(path):
+    header, seq = None, []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if line.startswith(">"):
+                if header is not None:
+                    yield header, "".join(seq)
+                header, seq = line[1:], []
+            elif header is not None:
+                seq.append(line.replace(" ", ""))
+    if header is not None:
+        yield header, "".join(seq)
+
+
+records = list(read_fasta(INPUT))
+total = len(records)
+
+if PARAMS["size"]:
+    shortest, longest = PARAMS["size"]
+    records = [r for r in records if shortest <= len(r[1]) <= longest]
+if PARAMS["motif"]:
+    records = [r for r in records if re.search(PARAMS["motif"], r[1])]
+if PARAMS["remove_fragments"]:
+    # Drop sequences that are more than 10% gaps or unknown residues.
+    records = [r for r in records
+               if r[1] and (r[1].count("-") + r[1].count("X")) / len(r[1]) <= 0.1]
+if PARAMS["deduplicate"]:
+    first = {}
+    for header, seq in records:
+        first.setdefault(seq, header)
+    records = [(header, seq) for seq, header in first.items()]
+if PARAMS["max_sequences"]:
+    records.sort(key=lambda r: len(r[1]), reverse=True)
+    records = records[:PARAMS["max_sequences"]]
+
+with open(OUTPUT, "w", encoding="utf-8") as out:
+    for header, seq in records:
+        out.write(">" + header + "\\n")
+        for i in range(0, len(seq), 60):
+            out.write(seq[i:i + 60] + "\\n")
+print(f"Filtered {total} sequences to {len(records)}")
+'''
+
+
 def generate_filter_commands(step, step_dir, input_file, remote_path) -> List[str]:
-    """Generate sequence filtering commands using Python/BioPython."""
+    """Generate commands that filter a FASTA file."""
     input_fasta = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
-
-    script = ["from Bio import SeqIO", "import re", ""]
-    script.append(f"records = list(SeqIO.parse('{input_fasta}', 'fasta'))")
-
-    if step.params.get('size'):
-        min_len, max_len = step.params['size']
-        script.append(f"records = [r for r in records if {min_len} <= len(r.seq) <= {max_len}]")
-
-    if step.params.get('motif'):
-        motif = step.params['motif']
-        script.append(f"records = [r for r in records if re.search(r'{motif}', str(r.seq))]")
-
-    if step.params.get('remove_fragments'):
-        script.append("records = [r for r in records if (str(r.seq).count('-') + str(r.seq).count('X')) / len(r.seq) <= 0.1]")
-
-    if step.params.get('deduplicate'):
-        script.append("seen = set()")
-        script.append("unique = [r for r in records if not (str(r.seq) in seen or seen.add(str(r.seq)))]")
-        script.append("records = unique")
-
-    if step.params.get('max_sequences'):
-        n = step.params['max_sequences']
-        script.append(f"records = sorted(records, key=lambda x: len(x.seq), reverse=True)[:{n}]")
-
-    script.append(f"SeqIO.write(records, '{step_dir}/filtered.fasta', 'fasta')")
-    script.append(f"print(f'Filtered to {{len(records)}} sequences')")
+    params = {key: step.params.get(key) for key in (
+        'size', 'motif', 'remove_fragments', 'deduplicate', 'max_sequences')}
+    script = (f"INPUT = {input_fasta!r}\n"
+              f"OUTPUT = {f'{step_dir}/filtered.fasta'!r}\n"
+              f"PARAMS = {params!r}\n{_FILTER_SCRIPT}")
 
     return [
-        f"cat > {step_dir}/filter.py << 'EOF'\n" + '\n'.join(script) + "\nEOF",
+        f"cat > {step_dir}/filter.py << 'EOF'\n{script}EOF",
         f"python3 {step_dir}/filter.py",
         f"CONTEXT[filtered_count]=$(grep -c '^>' {step_dir}/filtered.fasta || echo 0)"
     ]
@@ -204,6 +233,8 @@ def generate_embeddings_commands(step, step_dir, input_file, remote_path,
     docker compose invocation scopes to the same project that deployed the
     service.
     """
+    from .embeddings import container_python
+
     if docker_dir is None:
         docker_dir = f"{remote_job_dir}/docker"
 
@@ -219,16 +250,21 @@ def generate_embeddings_commands(step, step_dir, input_file, remote_path,
     flags_str = ' '.join(embedding_flags)
     gpu_id = int(step.params.get('gpu_id', 0))
 
+    in_container = f"docker compose --project-name {project_name} exec -T embeddings"
     return [
-        f"# Generate embeddings using Docker service",
+        "# Generate embeddings using Docker service",
         f"cd {docker_dir}",
         f"mkdir -p {step_dir}/embeddings",
-        f"docker compose --project-name {project_name} exec -T embeddings "
-        f"python /app/generate_embeddings.py "
+        "EMBED_EXIT=0",
+        f"{in_container} "
+        f"{container_python(model)} /app/generate_embeddings.py "
         f"--input {input_fasta} "
         f"--output {step_dir}/embeddings "
         f"--model {model} "
         f"--repr-layers {repr_layers_str} "
         f"{flags_str} "
-        f"--gpu {gpu_id}"
+        f"--gpu {gpu_id} || EMBED_EXIT=$?",
+        "# The container runs as root; hand its files over even after a failure",
+        f'{in_container} chown -hR "$(id -u):$(id -g)" {step_dir}/embeddings || true',
+        '[ "$EMBED_EXIT" -eq 0 ]',
     ]

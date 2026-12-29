@@ -1,5 +1,8 @@
 """Unit tests for remote/pipeline_scripts.py — pure bash-string builders."""
 
+import subprocess
+import sys
+
 import pytest
 
 from beak.remote.pipeline import PipelineStep
@@ -69,30 +72,55 @@ class TestGenerateFilterCommands:
             _step('filter', params), STEP_DIR, INPUT, REMOTE_PATH
         )
 
-    def test_writes_python_script_via_heredoc(self):
-        cmds = "\n".join(self._run({'size': [50, 500]}))
-        assert 'cat >' in cmds and "<< 'EOF'" in cmds
-        assert 'python3' in cmds
+    def _filter(self, tmp_path, fasta, **params):
+        """Run the generated commands; return the surviving headers."""
+        (tmp_path / "in.fasta").write_text(fasta)
+        cmds = generate_filter_commands(
+            _step('filter', params), str(tmp_path), str(tmp_path / "in.fasta"),
+            str(tmp_path))
+        # -I -S hides installed packages: the server has only plain Python.
+        script = "set -e\nCONTEXT=()\n" + "\n".join(cmds).replace(
+            "python3 ", f"{sys.executable} -I -S ")
+        subprocess.run(["bash", "-c", script], check=True, capture_output=True)
+        text = (tmp_path / "filtered.fasta").read_text()
+        return [line[1:] for line in text.splitlines() if line.startswith(">")]
 
-    def test_size_filter_emits_length_predicate(self):
-        cmds = "\n".join(self._run({'size': [100, 400]}))
-        assert '100 <= len(r.seq) <= 400' in cmds
+    FASTA = (">short x=1\nMKC\n>long\nMKCAAC\nWWWW\n>copy\nMKCAACWWWW\n"
+             ">gappy\nMKXX-AACWW\n>empty\n")
 
-    def test_motif_filter_uses_re_search(self):
-        cmds = "\n".join(self._run({'motif': 'GXGXXG'}))
-        assert "re.search(r'GXGXXG'" in cmds
+    @pytest.mark.parametrize("params,kept", [
+        ({}, ["short x=1", "long", "copy", "gappy", "empty"]),
+        ({"size": (4, 10)}, ["long", "copy", "gappy"]),
+        ({"size": [3, 3]}, ["short x=1"]),
+        ({"motif": "C.{2}C"}, ["long", "copy"]),
+        ({"deduplicate": True}, ["short x=1", "long", "gappy", "empty"]),
+        ({"remove_fragments": True}, ["short x=1", "long", "copy"]),
+        ({"max_sequences": 2}, ["long", "copy"]),
+        ({"deduplicate": True, "remove_fragments": True, "max_sequences": 1},
+         ["long"]),
+        ({"size": (500, 900)}, []),
+    ])
+    def test_filters(self, tmp_path, params, kept):
+        assert self._filter(tmp_path, self.FASTA, **params) == kept
 
-    def test_deduplicate_emits_seen_set(self):
-        cmds = "\n".join(self._run({'deduplicate': True}))
-        assert 'seen = set()' in cmds
+    def test_sequences_are_unchanged(self, tmp_path):
+        self._filter(tmp_path, ">a b\n" + "MKT" * 50 + "\n")
+        lines = (tmp_path / "filtered.fasta").read_text().splitlines()
+        assert lines[0] == ">a b"
+        assert "".join(lines[1:]) == "MKT" * 50
+        assert max(map(len, lines)) == 60
 
-    def test_max_sequences_emits_sort_and_slice(self):
-        cmds = "\n".join(self._run({'max_sequences': 1000}))
-        assert 'sorted(' in cmds and '[:1000]' in cmds
+    def test_motif_with_quotes_is_safe(self, tmp_path):
+        assert self._filter(tmp_path, ">a\nMK\n", motif="['\"]|MK") == ["a"]
 
-    def test_writes_filtered_fasta_output(self):
-        cmds = "\n".join(self._run({}))
-        assert f"{STEP_DIR}/filtered.fasta" in cmds
+    def test_options_that_do_nothing_are_refused(self):
+        from beak.remote.pipeline import Pipeline
+        p = Pipeline.__new__(Pipeline)
+        p.steps = []
+        with pytest.raises(ValueError, match="taxonomic_level"):
+            p.filter(taxonomic_level="Bacteria")
+        p.filter(size=(50, 200), deduplicate=True)
+        assert len(p.steps) == 1
 
 
 class TestGenerateTaxonomyCommands:
@@ -189,6 +217,22 @@ class TestGenerateEmbeddingsCommands:
     def test_custom_model_propagates(self):
         cmds = "\n".join(self._run({'model': 'esm2_t6_8M_UR50D'}))
         assert 'esm2_t6_8M_UR50D' in cmds
+
+    @pytest.mark.parametrize("model,python", [
+        ("esmc_300m", "/opt/esmc-venv/bin/python"),
+        ("esm3_sm_open_v1", "/opt/esmc-venv/bin/python"),
+        ("esm2_t6_8M_UR50D", "embeddings python")])
+    def test_model_runs_with_the_python_that_can_load_it(self, model, python):
+        cmds = "\n".join(self._run({'model': model}))
+        assert f"{python} /app/generate_embeddings.py" in cmds
+
+    def test_pipeline_default_model_exists(self):
+        from beak.remote.embeddings import ESMEmbeddings
+        from beak.remote.pipeline import Pipeline
+        p = Pipeline.__new__(Pipeline)
+        p.steps = []
+        p.embeddings()
+        assert p.steps[0].params['model'] in ESMEmbeddings.AVAILABLE_MODELS
 
     def test_include_mean_is_default(self):
         cmds = "\n".join(self._run({}))

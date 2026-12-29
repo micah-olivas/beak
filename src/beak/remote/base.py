@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import time
+import shlex
 import shutil
 import pandas as pd
 from pathlib import Path
@@ -477,7 +478,6 @@ class RemoteJobManager:
         present in the result; `found` is False for both "absent" and "probe
         failed", so a caller never mistakes silence for presence.
         """
-        import shlex
 
         entries = self._db_entry_skeleton()
         if not entries:
@@ -1756,6 +1756,20 @@ class RemoteJobManager:
 
     # ── Cancel / Cleanup / Log ──────────────────────────────────────
 
+    @staticmethod
+    def _uses_container(job_info: Dict) -> bool:
+        """True if any part of the job runs in the embeddings container."""
+        steps = job_info.get('steps') or []
+        return (job_info.get('job_type') == 'embeddings'
+                or any(s.get('type') == 'embeddings' for s in steps))
+
+    def _in_container(self, command: str) -> str:
+        """Shell text that runs a command, as root, in that container."""
+        docker_dir, project_name, _ = self._resolve_docker_dir()
+        return (f"(cd {shlex.quote(docker_dir)} && "
+                f"docker compose --project-name {project_name} "
+                f"exec -T embeddings {command} < /dev/null > /dev/null 2>&1)")
+
     def cancel(self, job_id: str):
         """Cancel a running job and its entire descendant tree.
 
@@ -1787,6 +1801,12 @@ class RemoteJobManager:
         self.conn.run(kill_tree, warn=True, hide=True)
 
         remote_path = job_db[job_id]['remote_path']
+        if self._uses_container(job_db[job_id]):
+            # The tree above has only the docker client. What it started in
+            # the container keeps running, so stop that by the job's path.
+            self.conn.run(self._in_container(
+                f"pkill -TERM -f -- {shlex.quote(remote_path + '/')}"),
+                warn=True, hide=True)
         self.conn.run(
             f'echo "Job cancelled: $(date)" >> {remote_path}/status.txt && '
             f'echo "ENDED_EPOCH=$(date +%s)" >> {remote_path}/status.txt && '
@@ -1828,7 +1848,6 @@ class RemoteJobManager:
         job_id` invariant alone should be sufficient on its own, but
         the cost of the extra guards is one shell test per cleanup.
         """
-        import shlex
 
         job_db = self._load_job_db()
 
@@ -1870,10 +1889,21 @@ class RemoteJobManager:
                 )
             print(f"✓ Cleaned up temp files for job {job_id}")
         else:
+            take_over = ''
+            if self._uses_container(job_db[job_id]):
+                # The container writes as root, and rm can't delete those
+                # files until they belong to this user. `-h` changes links
+                # themselves, never what they point to.
+                chown = self._in_container(
+                    'chown -hR "$(id -u):$(id -g)" "$p"')
+                take_over = (
+                    'if [ -n "$(find "$p" ! -user "$(id -un)" -print -quit)" ]; '
+                    f'then {chown} || true; fi; ')
             res = self.conn.run(
                 'set -e; '
                 f'p={quoted}; '
-                'if [ -d "$p" ] && [ ! -L "$p" ]; then rm -rf -- "$p"; fi',
+                'if [ -d "$p" ] && [ ! -L "$p" ]; then '
+                f'{take_over}rm -rf -- "$p"; fi',
                 hide=True, warn=True,
             )
             if not res.ok:
