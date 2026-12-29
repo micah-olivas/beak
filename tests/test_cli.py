@@ -563,6 +563,20 @@ class TestDoctorDatabaseTable:
         assert 'No current MMseqs2 index: uniref90.' in out
         assert 'mmseqs createindex /srv/db/UniRef90' in out
 
+    def test_unusable_databases_are_not_ok(self, monkeypatch):
+        entries = _db_entries()
+        entries['uniref90'].update(state='incomplete', usable=False,
+                                   index='absent')
+        entries['rfam'].update(state='fasta', usable=False)
+        db = {'path': '/srv/db', 'exists': True, 'entries': entries}
+        out = self._run(monkeypatch, db).output
+        assert "MMseqs2 can't search these databases" in out
+        assert 'uniref90: unfinished build' in out
+        assert 'rfam: FASTA, convert with' in out
+        assert ' OK ' not in out
+        # Indexing a database that can't be searched wouldn't help.
+        assert 'No current MMseqs2 index' not in out
+
     def test_no_hint_when_all_indexed(self, monkeypatch):
         db = {'path': '/srv/db', 'exists': True, 'entries': _db_entries()}
         assert 'No current MMseqs2 index' not in self._run(monkeypatch, db).output

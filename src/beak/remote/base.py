@@ -113,6 +113,7 @@ def _parse_load_probe(loadavg_out, nproc_out, mem_out, gpu_out):
 
 
 INDEX_STATES = frozenset({'present', 'absent', 'incomplete'})
+DB_STATES = frozenset({'ready', 'fasta', 'incomplete', 'empty'})
 
 
 def _int_or_none(s: str) -> Optional[int]:
@@ -124,9 +125,10 @@ def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
     """Parse the tab-separated database probe emitted by probe_databases().
 
     Each row is `<alias>\\t<found>\\t<has_taxonomy>`, optionally followed by
-    `\\t<db_mtime>\\t<index>\\t<index_mtime>\\t<index_bytes>`. The two flags
-    are "1"/"0", mtimes are epoch seconds, and `index` is one of
-    INDEX_STATES. Empty numeric fields mean "unknown" and parse to None.
+    `\\t<db_mtime>\\t<index>\\t<index_mtime>\\t<index_bytes>` and then
+    `\\t<state>`. The two flags are "1"/"0", mtimes are epoch seconds,
+    `index` is one of INDEX_STATES and `state` one of DB_STATES. Empty
+    numeric fields mean "unknown" and parse to None.
 
     Pure (no I/O) so it is unit-testable. A malformed row is skipped rather
     than guessed at — a missing alias reads as "not probed" downstream,
@@ -134,20 +136,22 @@ def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
 
     `index_stale` is True when the database is newer than its precomputed
     MMseqs2 index, which then needs rebuilding (`mmseqs createindex`).
+    `usable` is True only when MMseqs2 has the files it needs to search the
+    database, and None when that wasn't probed.
     """
     entries = {}
     for line in (stdout or '').splitlines():
         # Only strip the line ending: trailing fields may legitimately be
         # empty, and strip() would eat their tab separators.
         fields = line.rstrip('\r\n').split('\t')
-        if len(fields) not in (3, 7):
+        if len(fields) not in (3, 7, 8):
             continue
         alias, found, has_tax = fields[:3]
         if not alias.strip():
             continue
         entry = {'found': found == '1', 'has_taxonomy': has_tax == '1'}
-        if len(fields) == 7:
-            db_mtime, index, index_mtime, index_bytes = fields[3:]
+        if len(fields) >= 7:
+            db_mtime, index, index_mtime, index_bytes = fields[3:7]
             index = index.strip()
             entry['db_mtime'] = _int_or_none(db_mtime)
             entry['index'] = index if index in INDEX_STATES else None
@@ -159,17 +163,26 @@ def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
                 and entry['index_mtime'] is not None
                 and entry['db_mtime'] > entry['index_mtime']
             )
+        if len(fields) == 8:
+            state = fields[7].strip()
+            entry['state'] = state if state in DB_STATES else None
+            entry['usable'] = entry['state'] == 'ready'
         entries[alias.strip()] = entry
     return entries
 
 
 # Shell function run once per alias by probe_databases(): emits one
-# 7-field row for _parse_db_probe(). `mmseqs createindex <db>` writes
+# 8-field row for _parse_db_probe(). `mmseqs createindex <db>` writes
 # `<db>.idx` (or `<db>.idx.0`, `.1`, … when split), `<db>.idx.index`, and
 # `<db>.idx.dbtype` last, so the dbtype file marks a finished build and its
 # mtime is the date of indexing. Index files without it are a build in
 # progress or an abandoned one. Sizes come from `stat` on the handful of
 # index files, never `du` on the database directory.
+#
+# `<db>.dbtype` and `<db>.index` are what make `<db>` an MMseqs2 database. A
+# file with neither, starting with `>`, is a FASTA that was never converted;
+# anything else without them is an interrupted build. An empty `<db>.index`
+# means the database holds no sequences.
 _DB_PROBE_FN = (
     '_bkdb() { d=$2; f=0; [ -e "$d" ] && f=1; '
     't=0; [ -e "${d}_taxonomy" ] && t=1; '
@@ -180,8 +193,13 @@ _DB_PROBE_FN = (
     'elif ls -d "$d".idx* >/dev/null 2>&1; then s=incomplete; fi; '
     'if [ "$s" != absent ]; then '
     "sz=$(stat -c %s \"$d\".idx* 2>/dev/null | awk '{s+=$1} END {print s}'); fi; "
-    "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "
-    '"$1" "$f" "$t" "$dm" "$s" "$im" "$sz"; }'
+    'u=; if [ "$f" = 1 ]; then u=incomplete; '
+    'if [ -e "$d.dbtype" ] && [ -e "$d.index" ]; then '
+    'u=empty; [ -s "$d.index" ] && u=ready; '
+    'elif [ ! -e "$d.dbtype" ] && [ ! -e "$d.index" ] '
+    '&& [ "$(head -c 1 "$d" 2>/dev/null)" = ">" ]; then u=fasta; fi; fi; '
+    "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "
+    '"$1" "$f" "$t" "$dm" "$s" "$im" "$sz" "$u"; }'
 )
 
 
@@ -420,6 +438,8 @@ class RemoteJobManager:
                 'index_mtime': None,
                 'index_size': None,
                 'index_stale': None,
+                'state': None,
+                'usable': None,
                 # MMseqs2 taxonomy needs a `<db>_taxonomy` sidecar, so
                 # taxonomy-capability is a property of the sequence db
                 # rather than a separate category of database.
@@ -438,10 +458,10 @@ class RemoteJobManager:
         is a separate command and `doctor` stays fast.
 
         Returns {alias: {name, path, found, has_taxonomy, molecule, db_mtime,
-        index, index_mtime, index_size, index_stale}}; see _parse_db_probe
-        for the index fields. Every alias is present in the result; `found`
-        is False for both "absent" and "probe failed", so a caller never
-        mistakes silence for presence.
+        index, index_mtime, index_size, index_stale, state, usable}}; see
+        _parse_db_probe for the index and state fields. Every alias is
+        present in the result; `found` is False for both "absent" and "probe
+        failed", so a caller never mistakes silence for presence.
         """
         import shlex
 

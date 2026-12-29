@@ -41,6 +41,7 @@ offline before committing remote compute). `--json` works either per-command
 # 1. Preflight — confirm the remote is configured and reachable
 beak config show                 # is a host/user set?
 beak doctor --json               # {ok, tools, databases, disk, pfam}; exit 0 if ok, 1 if not
+#   .databases.entries.<alias>.usable is true if MMseqs2 can search that database
 # Gate the rest on `.ok` (or on `$? == 0`) before spending remote compute.
 
 # 2. Submit + block + parse — one call, one JSON object on stdout
