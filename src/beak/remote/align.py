@@ -2,7 +2,6 @@ import re
 import uuid
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
 from typing import Optional, Dict
 
 from .base import RemoteJobManager, job_script_preamble
@@ -231,10 +230,10 @@ class Align(RemoteJobManager):
         )
         remote_job_path = f"{self.remote_job_dir}/{job_id}"
 
-        self.conn.run(f'mkdir -p {remote_job_path}', hide=True)
+        self._run_setup(f'mkdir -p {remote_job_path}', verbose=not quiet)
 
         remote_input = f"{remote_job_path}/input.fasta"
-        self.conn.put(input_file, remote_input)
+        self._upload(input_file, remote_input, verbose=not quiet)
 
         log_path = f"{remote_job_path}/{algo_info['log_file']}"
         output_path = f"{remote_job_path}/alignment.{output_format}"
@@ -248,38 +247,14 @@ class Align(RemoteJobManager):
             remote_job_path, remote_input, filtered_input, output_path,
             log_path, algo_info['name'], align_cmd)
 
-        script_path = f"{remote_job_path}/run.sh"
-        self.conn.put(
-            local=self._write_temp_script(job_script),
-            remote=script_path
-        )
-        self.conn.run(f'chmod +x {script_path}', hide=True)
-
-        result = self.conn.run(
-            f'nohup {script_path} > {remote_job_path}/nohup.out 2>&1 & echo $!',
-            hide=True
-        )
-        pid = result.stdout.strip()
-
-        self.conn.run(f'echo {pid} > {remote_job_path}/pid.txt', hide=True)
-
-        # Atomic add — without holding the lock around the add, a
-        # concurrent status poll could read jobs.json before this
-        # entry exists and write it back without our new job, losing
-        # the submission.
-        with self._mutate_job_db() as db:
-            db[job_id] = {
-                'job_type': 'align',
-                'name': job_name,
-                'input_file': str(input_file),
-                'algorithm': algorithm,
-                'output_format': output_format,
-                'remote_path': remote_job_path,
-                'submitted_at': datetime.now().isoformat(),
-                'status': 'SUBMITTED',
-                'pid': pid,
-                'parameters': align_params,
-            }
+        self._start_job(job_id, job_script, {
+            'job_type': 'align',
+            'name': job_name,
+            'input_file': str(input_file),
+            'algorithm': algorithm,
+            'output_format': output_format,
+            'parameters': align_params,
+        }, verbose=not quiet)
 
         if not quiet:
             print(f"✓ Submitted {job_name} [{algo_info['name']}] ({job_id})")

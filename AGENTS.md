@@ -212,6 +212,11 @@ before parsing:
 | `2`  | Usage error (bad/missing arguments)                             |
 | `3`  | Remote unreachable (connection/timeout/SSH failure)            |
 
+BEAK reconnects by itself if SSH drops: for 2 minutes while submitting and 10
+minutes with `--wait`. After that it exits with `3`, and the error says whether
+the job "was not started", "may have started", or "may still be running". For
+the last two, check `beak status <id>`, or retry with `--reuse`.
+
 In `--json` mode a failure also prints `{"error": "...", "exit_code": N}` on
 stdout (in addition to setting the exit code), so a stdout-only consumer still
 sees the failure. Commands that already emitted a result object (`status

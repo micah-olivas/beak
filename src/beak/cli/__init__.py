@@ -9,12 +9,14 @@ from . import structures
 from . import setup
 from . import project
 from . import ui
+from ._common import RemoteUnreachable
 
 
 def cli_entry():
     """Console-script entry point (the `beak` command).
 
-    Behaves exactly like `main`, with one addition: in --json mode a Click
+    Behaves like `main`, with two additions. A lost connection is reported
+    as RemoteUnreachable instead of a traceback. In --json mode a Click
     error is rendered as {"error", "exit_code"} on stdout instead of plain
     text on stderr, so an agent parsing stdout still gets structured output
     on failure. Commands that already emitted their own structured object
@@ -27,7 +29,12 @@ def cli_entry():
 
     want_json = '--json' in sys.argv
     try:
-        rv = main.main(standalone_mode=False)
+        try:
+            rv = main.main(standalone_mode=False)
+        except BrokenPipeError:  # output piped to `head`, not the server
+            raise
+        except ConnectionError as e:
+            raise RemoteUnreachable(str(e)) from e
     except click.ClickException as e:
         if want_json:
             click.echo(_json.dumps({'error': e.format_message(),
