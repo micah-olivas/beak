@@ -16,6 +16,8 @@ bk.search.wait(job_id)
 hits = bk.search.get_results(job_id)    # pandas DataFrame
 ```
 
+Jobs keep running on the server if your connection drops or your laptop sleeps. `submit` and `wait` reconnect by themselves, and a dropped connection never starts a job twice.
+
 `bk.taxonomy`, `bk.align`, and `bk.embeddings` also have `submit`, `wait`, and `get_results`. MMseqs2 parameters can be passed to `bk.search.submit` directly, such as `e=0.001` or `threads=8`.
 
 Pfam scans return their results directly:

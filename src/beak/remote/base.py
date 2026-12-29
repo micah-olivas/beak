@@ -1015,23 +1015,25 @@ class RemoteJobManager:
     # States a job never leaves.
     _TERMINAL_STATES = ('COMPLETED', 'FAILED', 'CANCELLED')
 
-    # Longest wait for the server to answer a status check.
-    _STATUS_TIMEOUT_SECONDS = 60
+    # Longest wait for the server to answer a short command.
+    _REPLY_TIMEOUT_SECONDS = 60
 
-    def _run_with_deadline(self, command: str, seconds: float):
-        """Run a remote command, raising ConnectionError if it takes too long.
+    def _with_deadline(self, action, seconds: float):
+        """Return action(), raising ConnectionError if it takes too long.
 
         After a laptop sleeps, its SSH connection can look open but never
         answer. Fabric's own `timeout` starts only once a channel is open,
         and opening one is where such a connection hangs, so the limit here
         covers the whole call.
         """
+        from invoke.exceptions import ThreadException
+
         self.conn.open()  # has its own time limits
         outcome = {}
 
         def run():
             try:
-                outcome['result'] = self.conn.run(command, hide=True, warn=True)
+                outcome['result'] = action()
             except Exception as e:  # noqa: BLE001 — re-raised below
                 outcome['error'] = e
 
@@ -1041,9 +1043,32 @@ class RemoteJobManager:
         if worker.is_alive():
             self.conn.close()  # also releases the worker
             raise ConnectionError(f"no reply from the server in {seconds:g} s")
-        if 'error' in outcome:
-            raise outcome['error']
+        error = outcome.get('error')
+        if isinstance(error, ThreadException):  # a drop while reading output
+            raise ConnectionError("the connection dropped") from error
+        if error is not None:
+            raise error
         return outcome['result']
+
+    def _run_with_deadline(self, command: str):
+        """Run a short remote command, raising ConnectionError on a drop."""
+        result = self._with_deadline(
+            lambda: self.conn.run(command, hide=True, warn=True),
+            self._REPLY_TIMEOUT_SECONDS)
+        if getattr(result, 'exited', 0) == -1:
+            # paramiko's exit status when a connection ends mid-command
+            raise ConnectionError("the connection dropped")
+        return result
+
+    @staticmethod
+    def _pid_in_shell(job_info: Dict) -> str:
+        """The job's process ID, as text for a remote shell command.
+
+        A record has no pid if the connection dropped before the server's
+        reply arrived. The start command also writes it to pid.txt.
+        """
+        return str(job_info.get('pid') or
+                   f"$(cat {job_info['remote_path']}/pid.txt 2>/dev/null)")
 
     def _read_remote_state(self, job_info: Dict) -> tuple:
         """Return (is_running, status.txt lines) from one remote command.
@@ -1054,21 +1079,13 @@ class RemoteJobManager:
         jobs into FAILED. The process is checked before the file is read, so
         a job that ends in between is still seen with its final status.
         """
-        from invoke.exceptions import ThreadException
-
         command = (
-            f"if ps -p {job_info['pid']} -o pid= >/dev/null 2>&1; "
+            f'if ps -p "{self._pid_in_shell(job_info)}" -o pid= >/dev/null 2>&1; '
             "then echo BEAK_ALIVE; else echo BEAK_DEAD; fi; "
             f"cat {job_info['remote_path']}/status.txt 2>/dev/null "
             "|| echo NO_STATUS; echo BEAK_END"
         )
-        try:
-            result = self._run_with_deadline(
-                command, self._STATUS_TIMEOUT_SECONDS)
-        except ThreadException as e:  # how Fabric reports a drop mid-read
-            raise ConnectionError(
-                "the connection dropped during a status check") from e
-
+        result = self._run_with_deadline(command)
         lines = [line.strip() for line in result.stdout.splitlines()]
         # Anything before the first marker is login-shell output.
         start = next((i for i, line in enumerate(lines)
@@ -1458,6 +1475,119 @@ class RemoteJobManager:
             except KeyboardInterrupt:
                 print("\nStopped watching.")
 
+    # ── Submit ──────────────────────────────────────────────────────
+
+    # How long submitting keeps trying to reach the server, in seconds.
+    _SUBMIT_OUTAGE_SECONDS = 120
+    # Set before submitting to tag the job's record, so `--reuse` can find a
+    # job with the same inputs. Saved with the record, before the job starts.
+    fingerprint = None
+    # Slowest upload speed to allow for, in bytes per second.
+    _MIN_UPLOAD_SPEED = 20_000
+
+    def _run_setup(self, command: str, warn: bool = False,
+                   verbose: bool = True):
+        """Run a command that prepares a job, reconnecting if it drops.
+
+        The command must be safe to run twice. Raises RuntimeError if it
+        fails, unless `warn` is set.
+        """
+        result = self._retry_dropped(
+            lambda: self._run_with_deadline(command), verbose,
+            self._SUBMIT_OUTAGE_SECONDS, note="the job has not started yet",
+            gave_up="The job was not started.")
+        if not warn and not result.ok:
+            raise RuntimeError(
+                f"Could not prepare the job on the server: "
+                f"{(result.stderr or command).strip()}")
+        return result
+
+    def _upload(self, local: str, remote: str, verbose: bool = True):
+        """Upload a file for a job, reconnecting if the connection drops."""
+        limit = (self._REPLY_TIMEOUT_SECONDS
+                 + os.path.getsize(local) / self._MIN_UPLOAD_SPEED)
+
+        def put():
+            try:
+                self._with_deadline(lambda: self.conn.put(local, remote), limit)
+            except OSError as e:
+                # A plain OSError with no errno is the server refusing the
+                # write, which it does without giving a reason.
+                if (type(e) is OSError and e.errno is None
+                        and str(e) != 'Socket is closed'):
+                    raise RuntimeError(
+                        f"The server could not save {remote} ({e}). "
+                        "Its disk may be full.") from e
+                raise
+
+        self._retry_dropped(
+            put, verbose, self._SUBMIT_OUTAGE_SECONDS,
+            note="the job has not started yet",
+            gave_up="The job was not started.")
+
+    def _start_job(self, job_id: str, script: str, record: Dict,
+                   script_name: str = 'run.sh', verbose: bool = True) -> None:
+        """Upload a job script, start it once, and record the job.
+
+        The record is saved before the job starts, so a job that is running
+        always has one. Creating `.started` works only the first time, so
+        the start command can be repeated after a drop without starting a
+        second copy; it then returns the pid of the first.
+        """
+        remote_path = f"{self.remote_job_dir}/{job_id}"
+        script_path = f"{remote_path}/{script_name}"
+
+        local_script = self._write_temp_script(script)
+        try:
+            self._upload(local_script, script_path, verbose)
+        finally:
+            os.unlink(local_script)
+
+        if self.fingerprint:
+            record = {**record, 'fingerprint': self.fingerprint}
+
+        def save(pid):
+            with self._mutate_job_db() as db:
+                db[job_id] = {
+                    **record,
+                    'remote_path': remote_path,
+                    'submitted_at': datetime.now().isoformat(),
+                    'status': 'SUBMITTED',
+                    'pid': pid,
+                }
+
+        pid_file = f"{remote_path}/pid.txt"
+        command = (
+            f"chmod +x {script_path}; "
+            f"if mkdir {remote_path}/.started; then "
+            f"nohup {script_path} > {remote_path}/nohup.out 2>&1 < /dev/null & "
+            f"echo $! > {pid_file}; fi; "
+            # After a drop, the first attempt may still be writing the pid.
+            f"for i in 1 2 3 4 5 6 7 8 9 10; do "
+            f"[ -s {pid_file} ] || [ ! -d {remote_path}/.started ] && break; "
+            "sleep 0.5; done; "
+            f'echo "BEAK_PID=$(cat {pid_file})"; echo BEAK_END'
+        )
+
+        def start():
+            result = self._run_with_deadline(command)
+            lines = result.stdout.split()
+            if not lines or lines[-1] != 'BEAK_END':
+                raise ConnectionError("the connection dropped")
+            pid = lines[-2].partition('BEAK_PID=')[2]
+            if not pid.isdigit():
+                raise RuntimeError(
+                    f"The server did not start job {job_id}: "
+                    f"{(result.stderr or 'no process ID').strip()}")
+            return pid
+
+        save(None)
+        save(self._retry_dropped(
+            start, verbose, self._SUBMIT_OUTAGE_SECONDS,
+            note="the job will not be started twice",
+            gave_up=f"Job {job_id} may have started: check it with "
+                    f"`beak status {job_id}`."))
+
     # ── Wait ────────────────────────────────────────────────────────
 
     # How long `wait()` keeps trying to reach the server, in seconds.
@@ -1482,13 +1612,13 @@ class RemoteJobManager:
             return False
         return isinstance(error, (OSError, EOFError, SSHException))
 
-    def _retry_dropped(self, check, job_id: str, verbose: bool,
-                       max_outage: float):
+    def _retry_dropped(self, check, verbose: bool, max_outage: float,
+                       note: str, gave_up: str):
         """Return check(), reconnecting for up to `max_outage` seconds.
 
-        The remote job runs under nohup, so losing the connection affects
-        only the polling. Waits 5 s after the first failure, doubling up
-        to 60 s.
+        `check` must be safe to repeat. Waits 5 s after the first failure,
+        doubling up to 60 s. `note` ends the message shown on each retry
+        and `gave_up` ends the final error.
         """
         dropped_at = None
         delay = 5
@@ -1505,12 +1635,11 @@ class RemoteJobManager:
                 if now - dropped_at >= max_outage:
                     raise ConnectionError(
                         f"Lost contact with the server for "
-                        f"{max_outage / 60:g} minutes ({reason}). Job {job_id} may "
-                        f"still be running: check it with `beak status {job_id}`."
+                        f"{max_outage / 60:g} minutes ({reason}). {gave_up}"
                     ) from e
                 if verbose:
-                    print(f"  Connection dropped ({reason}). Retrying in {delay} s; "
-                          "the job is not affected.")
+                    print(f"  Connection dropped ({reason}). "
+                          f"Retrying in {delay} s; {note}.")
                 try:
                     self.conn.close()  # the next command opens a new one
                 except Exception:  # noqa: BLE001 — it is already broken
@@ -1518,18 +1647,26 @@ class RemoteJobManager:
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
 
+    def _retry_wait(self, check, job_id: str, verbose: bool,
+                    max_outage: Optional[float]):
+        """_retry_dropped for a started job, which a drop can't affect."""
+        return self._retry_dropped(
+            check, verbose,
+            self._MAX_OUTAGE_SECONDS if max_outage is None else max_outage,
+            note="the job is not affected",
+            gave_up=f"Job {job_id} may still be running: check it with "
+                    f"`beak status {job_id}`.")
+
     def _poll_until_finished(self, job_id: str, check_interval: float,
                              verbose: bool, label: str,
                              max_outage: Optional[float] = None) -> Dict:
         """Poll until the job ends and return its last status() dict."""
-        if max_outage is None:
-            max_outage = self._MAX_OUTAGE_SECONDS
         if verbose:
             print(f"Waiting for {label.lower()} {job_id}...")
 
         while True:
-            info = self._retry_dropped(lambda: self.status(job_id), job_id,
-                                       verbose, max_outage)
+            info = self._retry_wait(lambda: self.status(job_id), job_id,
+                                    verbose, max_outage)
             status = info['status']
             runtime = info.get('runtime', 'unknown')
             if verbose:
@@ -1561,12 +1698,10 @@ class RemoteJobManager:
                 reached (default 600). A refused login is raised immediately.
         """
         if show_progress:
-            outage = self._MAX_OUTAGE_SECONDS if max_outage is None else max_outage
-
             def watch():
                 self.print_detailed_status(job_id, watch=True)
                 return self.status(job_id)['status']
-            return self._retry_dropped(watch, job_id, verbose, outage)
+            return self._retry_wait(watch, job_id, verbose, max_outage)
 
         return self._poll_until_finished(
             job_id, check_interval, verbose, "Job", max_outage)['status']
@@ -1637,7 +1772,7 @@ class RemoteJobManager:
         if job_id not in job_db:
             raise ValueError(f"Job {job_id} not found")
 
-        pid = job_db[job_id]['pid']
+        pid = self._pid_in_shell(job_db[job_id])
 
         kill_tree = (
             'descendants() { '
@@ -1645,7 +1780,7 @@ class RemoteJobManager:
             '  kids=$(pgrep -P "$p" 2>/dev/null); '
             '  for k in $kids; do descendants "$k"; echo "$k"; done; '
             '}; '
-            f'ALL=$(descendants {pid}; echo {pid}); '
+            f'PID={pid}; ALL=$(descendants $PID; echo $PID); '
             'kill -TERM $ALL 2>/dev/null; sleep 2; '
             'kill -KILL $ALL 2>/dev/null; true'
         )

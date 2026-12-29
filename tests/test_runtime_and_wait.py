@@ -170,7 +170,7 @@ class TestStatusCheck:
                 self.closed.set()
 
         m = _manager(Frozen(""))
-        m._STATUS_TIMEOUT_SECONDS = 0.05
+        m._REPLY_TIMEOUT_SECONDS = 0.05
         with pytest.raises(ConnectionError, match="no reply"):
             m.status("j")
         assert m.conn.closed.is_set()

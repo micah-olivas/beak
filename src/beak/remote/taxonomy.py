@@ -1,7 +1,6 @@
 import uuid
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
 from typing import Optional, Dict
 
 from .base import RemoteJobManager, job_script_preamble
@@ -173,9 +172,9 @@ class MMseqsTaxonomy(RemoteJobManager):
         db_path = self._resolve_database(database)
 
         # Verify database exists
-        db_check = self.conn.run(
+        db_check = self._run_setup(
             f'[ -e {db_path} ] && echo "EXISTS" || echo "NOT_FOUND"',
-            hide=True, warn=True
+            warn=True, verbose=not quiet
         )
 
         if db_check.stdout.strip() == "NOT_FOUND":
@@ -187,9 +186,9 @@ class MMseqsTaxonomy(RemoteJobManager):
             )
 
         # Check if taxonomy files exist
-        tax_check = self.conn.run(
+        tax_check = self._run_setup(
             f'[ -e {db_path}_taxonomy ] && echo "EXISTS" || echo "NOT_FOUND"',
-            hide=True, warn=True
+            warn=True, verbose=not quiet
         )
 
         if tax_check.stdout.strip() == "NOT_FOUND":
@@ -199,11 +198,11 @@ class MMseqsTaxonomy(RemoteJobManager):
             )
 
         # Create remote job directory
-        self.conn.run(f'mkdir -p {remote_job_path}/tmp', hide=True)
+        self._run_setup(f'mkdir -p {remote_job_path}/tmp', verbose=not quiet)
 
         # Upload query file
         remote_query = f"{remote_job_path}/query.fasta"
-        self.conn.put(query_file, remote_query)
+        self._upload(query_file, remote_query, verbose=not quiet)
 
         # Thread cap — same shared-server reasoning as MMseqsSearch.
         # Apply via mmseqs_params so an explicit caller override
@@ -227,34 +226,14 @@ class MMseqsTaxonomy(RemoteJobManager):
         job_script = build_taxonomy_script(
             remote_job_path, remote_query, db_path, param_str)
 
-        script_path = f"{remote_job_path}/run.sh"
-        self.conn.put(
-            local=self._write_temp_script(job_script),
-            remote=script_path
-        )
-        self.conn.run(f'chmod +x {script_path}', hide=True)
-
-        result = self.conn.run(
-            f'nohup {script_path} > {remote_job_path}/nohup.out 2>&1 & echo $!',
-            hide=True
-        )
-        pid = result.stdout.strip()
-
-        self.conn.run(f'echo {pid} > {remote_job_path}/pid.txt', hide=True)
-
-        with self._mutate_job_db() as db:
-            db[job_id] = {
-                'job_type': 'taxonomy',
-                'name': job_name,
-                'database': database,
-                'database_path': db_path,
-                'input_file': str(query_file),
-                'remote_path': remote_job_path,
-                'submitted_at': datetime.now().isoformat(),
-                'status': 'SUBMITTED',
-                'pid': pid,
-                'parameters': {**mmseqs_params, 'tax_lineage': tax_lineage},
-            }
+        self._start_job(job_id, job_script, {
+            'job_type': 'taxonomy',
+            'name': job_name,
+            'database': database,
+            'database_path': db_path,
+            'input_file': str(query_file),
+            'parameters': {**mmseqs_params, 'tax_lineage': tax_lineage},
+        }, verbose=not quiet)
 
         if not quiet:
             print(f"✓ Submitted {job_name} → {database} ({job_id})")

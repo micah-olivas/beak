@@ -40,7 +40,7 @@ Options shared by all four:
 
 | Option | Effect |
 | --- | --- |
-| `--wait` | wait for the job to finish |
+| `--wait` | wait for the job to finish, reconnecting if the connection drops |
 | `--reuse` | return an existing job with the same inputs instead of starting another |
 | `--dry-run` | check the inputs and show the plan without connecting |
 | `--json` | print JSON for use in scripts |

@@ -38,18 +38,6 @@ def _emit_reuse(ctx, existing, json_local=False):
     )
 
 
-def _record_fingerprint(mgr, job_id, fingerprint):
-    """Persist a submission's fingerprint on its job record (best-effort)."""
-    if not fingerprint:
-        return
-    try:
-        with mgr._mutate_job_db() as db:
-            if job_id in db:
-                db[job_id]['fingerprint'] = fingerprint
-    except Exception:  # noqa: BLE001 — dedup metadata is non-critical
-        pass
-
-
 def _emit_plan(ctx, plan, json_local=False):
     """Print what a submit *would* do, then return without submitting.
 
@@ -66,7 +54,7 @@ def _emit_plan(ctx, plan, json_local=False):
 
 
 def _finish_submit(ctx, mgr, job_id, job_type, job_name,
-                   json_local=False, wait=False, interval=30, fingerprint=None):
+                   json_local=False, wait=False, interval=30):
     """Shared post-submit flow: optional blocking wait, JSON emission, exit code.
 
     In human mode the manager already printed its own confirmation and
@@ -76,7 +64,6 @@ def _finish_submit(ctx, mgr, job_id, job_type, job_name,
     (exit 1) so an agent never reads a failed/cancelled job as success.
     """
     use_json = json_mode(ctx, json_local)
-    _record_fingerprint(mgr, job_id, fingerprint)
     status = 'SUBMITTED'
     if wait:
         status = mgr.wait(job_id, check_interval=interval, verbose=not use_json)
@@ -246,14 +233,14 @@ def search(ctx, query, database, job_name, preset, uniprot,
         job_name = auto_name_from_pfam(query_file, 'search')
 
     mgr = get_manager(job_type='search')
+    mgr.fingerprint = fp
     kwargs = {}
     if preset:
         kwargs['preset'] = preset
     job_id = mgr.submit(query_file, database=database, job_name=job_name,
                         quiet=json_mode(ctx, json_local), **kwargs)
     _finish_submit(ctx, mgr, job_id, 'search', job_name,
-                   json_local=json_local, wait=wait, interval=interval,
-                   fingerprint=fp)
+                   json_local=json_local, wait=wait, interval=interval)
 
 
 @main.command()
@@ -300,12 +287,12 @@ def taxonomy(ctx, query, database, job_name, no_lineage, uniprot,
         job_name = auto_name_from_pfam(query_file, 'taxonomy')
 
     mgr = get_manager(job_type='taxonomy')
+    mgr.fingerprint = fp
     job_id = mgr.submit(query_file, database=database, job_name=job_name,
                         tax_lineage=not no_lineage,
                         quiet=json_mode(ctx, json_local))
     _finish_submit(ctx, mgr, job_id, 'taxonomy', job_name,
-                   json_local=json_local, wait=wait, interval=interval,
-                   fingerprint=fp)
+                   json_local=json_local, wait=wait, interval=interval)
 
 
 @main.command()
@@ -342,14 +329,14 @@ def align(ctx, input_file, job_name, algorithm, output_format,
         job_name = auto_name_from_pfam(input_file, 'align')
 
     mgr = get_manager(job_type='align')
+    mgr.fingerprint = fp
     kwargs = {'algorithm': algorithm}
     if output_format:
         kwargs['output_format'] = output_format
     job_id = mgr.submit(input_file, job_name=job_name,
                         quiet=json_mode(ctx, json_local), **kwargs)
     _finish_submit(ctx, mgr, job_id, 'align', job_name,
-                   json_local=json_local, wait=wait, interval=interval,
-                   fingerprint=fp)
+                   json_local=json_local, wait=wait, interval=interval)
 
 
 @main.command()
@@ -475,6 +462,7 @@ def embeddings(ctx, input_file, source_job_id, model, job_name, repr_layers,
             return
 
     mgr = get_manager(job_type='embeddings')
+    mgr.fingerprint = fp
 
     if source_job_id:
         remote_input = _resolve_source_job_fasta(source_job_id)
@@ -492,8 +480,7 @@ def embeddings(ctx, input_file, source_job_id, model, job_name, repr_layers,
             quiet=use_json,
         )
         _finish_submit(ctx, mgr, job_id, 'embeddings', job_name,
-                       json_local=json_local, wait=wait, interval=interval,
-                       fingerprint=fp)
+                       json_local=json_local, wait=wait, interval=interval)
         return
 
     # Local-FASTA path: validate structure and show a size estimate so
@@ -552,8 +539,7 @@ def embeddings(ctx, input_file, source_job_id, model, job_name, repr_layers,
         quiet=use_json,
     )
     _finish_submit(ctx, mgr, job_id, 'embeddings', job_name,
-                   json_local=json_local, wait=wait, interval=interval,
-                   fingerprint=fp)
+                   json_local=json_local, wait=wait, interval=interval)
 
 
 def _resolve_source_job_fasta(job_id: str) -> str:

@@ -1,7 +1,6 @@
 import uuid
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
 from typing import Optional, Dict, List
 
 from .base import RemoteJobManager, job_script_preamble
@@ -502,29 +501,29 @@ class ESMEmbeddings(RemoteJobManager):
             job_name = f"esm_{generate_readable_name()}"
         remote_job_path = f"{self.remote_job_dir}/{job_id}"
 
-        self.conn.run(f'mkdir -p {remote_job_path}', hide=True)
+        self._run_setup(f'mkdir -p {remote_job_path}', verbose=not quiet)
         # Embeddings are written under {remote_job_path}/embeddings/ by
         # generate_embeddings.py. Pre-create it so we can stage the
         # inherited taxonomy TSV alongside the pickles — it'll ride back
         # in the results tarball automatically.
         embeddings_dir = f"{remote_job_path}/embeddings"
-        self.conn.run(f'mkdir -p {embeddings_dir}', hide=True)
+        self._run_setup(f'mkdir -p {embeddings_dir}', verbose=not quiet)
 
         job_remote_input = f"{remote_job_path}/input.fasta"
         if input_file is not None:
-            self.conn.put(input_file, job_remote_input)
+            self._upload(input_file, job_remote_input, verbose=not quiet)
             input_record = str(input_file)
         else:
             # Copy rather than move: source job dir stays intact.
-            check = self.conn.run(
+            check = self._run_setup(
                 f'[ -f {remote_input} ] && echo OK || echo MISSING',
-                hide=True, warn=True,
+                warn=True, verbose=not quiet
             )
             if check.stdout.strip() != 'OK':
                 raise FileNotFoundError(
                     f"Remote FASTA not found on {self.conn.host}: {remote_input}"
                 )
-            self.conn.run(f'cp {remote_input} {job_remote_input}', hide=True)
+            self._run_setup(f'cp {remote_input} {job_remote_input}', verbose=not quiet)
             input_record = f"remote:{remote_input}"
 
             # Carry hit taxonomy forward from the source search job so
@@ -539,37 +538,19 @@ class ESMEmbeddings(RemoteJobManager):
             include_mean, include_per_tok, gpu_id
         )
 
-        script_path = f"{remote_job_path}/run.sh"
-        self.conn.put(
-            local=self._write_temp_script(job_script),
-            remote=script_path
-        )
-        self.conn.run(f'chmod +x {script_path}', hide=True)
-
-        result = self.conn.run(
-            f'nohup {script_path} > {remote_job_path}/nohup.out 2>&1 & echo $!',
-            hide=True
-        )
-        pid = result.stdout.strip()
-
-        with self._mutate_job_db() as db:
-            db[job_id] = {
-                'job_type': 'embeddings',
-                'name': job_name,
-                'model': model,
-                'input_file': input_record,
-                'source_job_id': source_job_id,
-                'remote_path': remote_job_path,
-                'submitted_at': datetime.now().isoformat(),
-                'status': 'SUBMITTED',
-                'pid': pid,
-                'parameters': {
-                    'repr_layers': repr_layers,
-                    'include_mean': include_mean,
-                    'include_per_tok': include_per_tok,
-                    'gpu_id': gpu_id,
-                },
-            }
+        self._start_job(job_id, job_script, {
+            'job_type': 'embeddings',
+            'name': job_name,
+            'model': model,
+            'input_file': input_record,
+            'source_job_id': source_job_id,
+            'parameters': {
+                'repr_layers': repr_layers,
+                'include_mean': include_mean,
+                'include_per_tok': include_per_tok,
+                'gpu_id': gpu_id,
+            },
+        }, verbose=not quiet)
 
         model_info = self.AVAILABLE_MODELS[model]
         if not quiet:

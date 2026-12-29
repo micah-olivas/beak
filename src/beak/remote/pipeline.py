@@ -5,7 +5,6 @@ from itertools import cycle
 
 from pathlib import Path
 import uuid
-from datetime import datetime
 from typing import Optional, Dict, List, Any, Callable
 import pandas as pd
 
@@ -419,50 +418,23 @@ class Pipeline(RemoteJobManager):
         remote_job_path = f"{self.remote_job_dir}/{job_id}"
 
         # Create remote job directory
-        self.conn.run(f'mkdir -p {remote_job_path}', hide=True)
+        self._run_setup(f'mkdir -p {remote_job_path}')
 
         # Upload initial input file
         remote_input = f"{remote_job_path}/input.fasta"
-        self.conn.put(self.initial_input, remote_input)
+        self._upload(self.initial_input, remote_input)
         
         # Generate pipeline script
         pipeline_script = self._generate_pipeline_script(job_id, remote_job_path)
         
-        # Upload and execute pipeline script
-        script_path = f"{remote_job_path}/pipeline.sh"
-        self.conn.put(
-            local=self._write_temp_script(pipeline_script),
-            remote=script_path
-        )
-        self.conn.run(f'chmod +x {script_path}', hide=True)
-        
-        # Submit job in background
-        result = self.conn.run(
-            f'nohup {script_path} > {remote_job_path}/nohup.out 2>&1 & echo $!',
-            hide=True
-        )
-        pid = result.stdout.strip()
-        
-        # Save PID
-        self.conn.run(f'echo {pid} > {remote_job_path}/pid.txt', hide=True)
-
-        # After executing, check the actual script on server
-        result = self.conn.run(f'cat {remote_job_path}/pipeline.sh', hide=True)
-        
-        # Update local job database (atomic add)
-        with self._mutate_job_db() as db:
-            db[job_id] = {
-                'job_type': 'pipeline',
-                'name': job_name,
-                'steps': [
-                    {'type': s.step_type, 'params': s.params}
-                    for s in self.steps
-                ],
-                'remote_path': remote_job_path,
-                'submitted_at': datetime.now().isoformat(),
-                'status': 'SUBMITTED',
-                'pid': pid,
-            }
+        self._start_job(job_id, pipeline_script, {
+            'job_type': 'pipeline',
+            'name': job_name,
+            'steps': [
+                {'type': s.step_type, 'params': s.params}
+                for s in self.steps
+            ],
+        }, script_name='pipeline.sh')
         
         steps_str = ' → '.join(s.step_type for s in self.steps)
         print(f"✓ Submitted {job_name}: {steps_str} ({job_id})")
