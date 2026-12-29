@@ -353,8 +353,6 @@ def build_taxonomy_script(remote_job_path: str, remote_query: str,
                f"{remote_job_path}/taxonomyResult*")
     return f"""#!/bin/bash
 {job_script_preamble(remote_job_path, cleanup=scratch)}
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo "RUNNING" >> {remote_job_path}/status.txt
 
 mmseqs createdb {remote_query} {remote_job_path}/queryDB \\
   2>&1 | tee {remote_job_path}/mmseqs.log
@@ -374,11 +372,9 @@ mmseqs createtsv \\
   2>&1 | tee -a {remote_job_path}/mmseqs.log
 
 if [ -f {remote_job_path}/results.tsv ]; then
-    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
-    echo "COMPLETED" >> {remote_job_path}/status.txt
+    record_end COMPLETED
 else
-    echo "Job failed: $(date) (no results.tsv)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "no results.tsv"
 fi
 
 rm -rf {scratch}

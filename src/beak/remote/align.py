@@ -354,8 +354,6 @@ def build_align_script(remote_job_path: str, remote_input: str,
     """
     return f"""#!/bin/bash
 {job_script_preamble(remote_job_path)}
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo 'RUNNING' >> {remote_job_path}/status.txt
 
 # Filter empty sequences
 awk '/^>/ {{if (seq) print header "\\n" seq; header=$0; seq=""; next}} {{seq=seq $0}} END {{if (seq) print header "\\n" seq}}' {remote_input} | \\
@@ -365,7 +363,7 @@ SEQ_COUNT=$(grep -c '^>' {filtered_input} || echo 0)
 
 if [ "$SEQ_COUNT" -eq 0 ]; then
     echo "Error: No valid sequences found" | tee -a {log_path}
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "no valid sequences"
     exit 1
 fi
 
@@ -373,8 +371,8 @@ fi
 {align_cmd}
 
 if [ -s {output_path} ]; then
-    echo "COMPLETED" >> {remote_job_path}/status.txt
+    record_end COMPLETED
 else
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "no alignment"
 fi
 """

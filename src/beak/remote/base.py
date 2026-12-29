@@ -16,11 +16,16 @@ from typing import Dict, Optional
 
 
 def job_script_preamble(remote_job_path: str, cleanup: str = "") -> str:
-    """Shell lines that make a job script record FAILED on any error.
+    """Shell lines that start a job script and record how it ends.
 
-    `set -e` alone is not enough: beak's scripts pipe tools through
-    `tee`, and without `pipefail` a pipeline's exit status is tee's, so a
-    failed `mmseqs search` read as success. The ERR trap writes FAILED
+    Writes the start time and RUNNING to status.txt, and defines
+    `record_end STATUS [note]`, which writes the end time and the final
+    status. Scripts call `record_end` instead of writing status.txt
+    themselves, so every job has both times.
+
+    `set -e` alone does not catch every error: beak's scripts pipe tools
+    through `tee`, and without `pipefail` a pipeline's exit status is tee's,
+    so a failed `mmseqs search` reads as success. The ERR trap records FAILED
     before `set -e` exits, so a crash never leaves status.txt at RUNNING.
     Commands in an `if` test or an `||` list don't fire the trap, so
     deliberate best-effort steps (`cmd || echo skipped`) still work.
@@ -33,8 +38,17 @@ def job_script_preamble(remote_job_path: str, cleanup: str = "") -> str:
     status = f"{remote_job_path}/status.txt"
     return (
         "set -eo pipefail\n"
-        f"trap 'echo \"Job failed: $(date)\" >> {status}; "
-        f"echo FAILED >> {status}{remove}' ERR\n"
+        "record_end() {\n"
+        f'  echo "Job ended: $(date)${{2:+ ($2)}}" >> {status}\n'
+        f'  echo "ENDED_EPOCH=$(date +%s)" >> {status}\n'
+        f'  echo "$1" >> {status}\n'
+        "}\n"
+        # `|| true` lets the cleanup run even if status.txt can't be
+        # written, for example because the disk is full.
+        f"trap 'record_end FAILED || true{remove}' ERR\n"
+        f'echo "Job started: $(date)" > {status}\n'
+        f'echo "STARTED_EPOCH=$(date +%s)" >> {status}\n'
+        f"echo RUNNING >> {status}\n"
     )
 
 
@@ -998,55 +1012,102 @@ class RemoteJobManager:
                 pass
         return 'SUBMITTED'
 
-    # Terminal states a job can settle into.
+    # States a job never leaves.
     _TERMINAL_STATES = ('COMPLETED', 'FAILED', 'CANCELLED')
+
+    # Longest wait for the server to answer a status check.
+    _STATUS_TIMEOUT_SECONDS = 60
+
+    def _run_with_deadline(self, command: str, seconds: float):
+        """Run a remote command, raising ConnectionError if it takes too long.
+
+        After a laptop sleeps, its SSH connection can look open but never
+        answer. Fabric's own `timeout` starts only once a channel is open,
+        and opening one is where such a connection hangs, so the limit here
+        covers the whole call.
+        """
+        self.conn.open()  # has its own time limits
+        outcome = {}
+
+        def run():
+            try:
+                outcome['result'] = self.conn.run(command, hide=True, warn=True)
+            except Exception as e:  # noqa: BLE001 — re-raised below
+                outcome['error'] = e
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(seconds)
+        if worker.is_alive():
+            self.conn.close()  # also releases the worker
+            raise ConnectionError(f"no reply from the server in {seconds:g} s")
+        if 'error' in outcome:
+            raise outcome['error']
+        return outcome['result']
+
+    def _read_remote_state(self, job_info: Dict) -> tuple:
+        """Return (is_running, status.txt lines) from one remote command.
+
+        Raises ConnectionError unless the whole reply arrived. When SSH drops
+        mid-command, paramiko reports exit status -1 with empty output, which
+        otherwise looks the same as "the process is gone" and turned running
+        jobs into FAILED. The process is checked before the file is read, so
+        a job that ends in between is still seen with its final status.
+        """
+        from invoke.exceptions import ThreadException
+
+        command = (
+            f"if ps -p {job_info['pid']} -o pid= >/dev/null 2>&1; "
+            "then echo BEAK_ALIVE; else echo BEAK_DEAD; fi; "
+            f"cat {job_info['remote_path']}/status.txt 2>/dev/null "
+            "|| echo NO_STATUS; echo BEAK_END"
+        )
+        try:
+            result = self._run_with_deadline(
+                command, self._STATUS_TIMEOUT_SECONDS)
+        except ThreadException as e:  # how Fabric reports a drop mid-read
+            raise ConnectionError(
+                "the connection dropped during a status check") from e
+
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        # Anything before the first marker is login-shell output.
+        start = next((i for i, line in enumerate(lines)
+                      if line in ('BEAK_ALIVE', 'BEAK_DEAD')), None)
+        if start is None or lines[-1] != 'BEAK_END':
+            raise ConnectionError("the connection dropped during a status check")
+        return lines[start] == 'BEAK_ALIVE', lines[start + 1:-1]
 
     @staticmethod
     def _parse_status_epochs(status_lines):
-        """Pull STARTED_EPOCH / ENDED_EPOCH (unix seconds) from status.txt.
+        """Return (started, ended) in unix seconds from status.txt.
 
-        Job scripts emit these on the *remote* clock, so an end−start diff is
-        the true compute duration — independent of the client clock, any
-        client-side polling gap, and timezone. Either may be None for jobs
-        submitted before the markers existed. Returns (started, ended).
+        Job scripts write both on the server's clock, so the difference is
+        the time the job ran for, whatever the local clock or time zone.
+        Either is None if missing. The first ENDED_EPOCH counts: cancelling
+        a job that has already finished appends a second one.
         """
-        started = ended = None
+        found = {}
         for line in status_lines:
-            line = line.strip()
-            if line.startswith('STARTED_EPOCH='):
-                try:
-                    started = int(line.split('=', 1)[1])
-                except ValueError:
-                    pass
-            elif line.startswith('ENDED_EPOCH='):
-                try:
-                    ended = int(line.split('=', 1)[1])
-                except ValueError:
-                    pass
-        return started, ended
+            key, _, value = line.strip().partition('=')
+            if key in ('STARTED_EPOCH', 'ENDED_EPOCH') and value.isdigit():
+                found.setdefault(key, int(value))
+        return found.get('STARTED_EPOCH'), found.get('ENDED_EPOCH')
 
     @classmethod
-    def _compute_runtime(cls, job_info, status, status_lines, finished_at=None):
-        """Human runtime string, most accurate source first.
+    def _compute_runtime(cls, job_info, status, status_lines) -> str:
+        """Runtime to show for a job.
 
-        1. Remote epoch markers (start→end) — the true compute time.
-        2. A terminal job with no markers (submitted before this change):
-           the frozen ``finished_at`` stamp minus submit time.
-        3. Otherwise (still running, or no data): live now − submit.
-
-        Only case 3 grows over time; a finished job's runtime is stable and
-        no longer inflates when you check back long after it completed —
-        which is what produced the bogus multi-hour runtime after a
-        client-side reconnect gap.
+        A finished job's runtime comes only from the times its script
+        recorded. Without both (a job from before they were recorded, or one
+        killed outright) the end time isn't known, so this is 'unknown'.
+        For any other job it is the time since submission.
         """
-        started, ended = cls._parse_status_epochs(status_lines)
-        if started is not None and ended is not None and ended >= started:
+        if status in cls._TERMINAL_STATES:
+            started, ended = cls._parse_status_epochs(status_lines)
+            if started is None or ended is None or ended < started:
+                return 'unknown'
             return str(timedelta(seconds=ended - started))
-
         submitted_at = datetime.fromisoformat(job_info['submitted_at'])
-        if status in cls._TERMINAL_STATES and finished_at:
-            end = datetime.fromisoformat(finished_at)
-            return str(end - submitted_at).split('.')[0]
         return str(datetime.now() - submitted_at).split('.')[0]
 
     def status(self, job_id: str, verbose: bool = False) -> Dict:
@@ -1066,38 +1127,20 @@ class RemoteJobManager:
             return {'status': 'UNKNOWN', 'error': 'Job ID not found'}
 
         job_info = job_db[job_id]
-        remote_path = job_info['remote_path']
-
-        # Check if process is still running
-        pid = job_info['pid']
-        ps_result = self.conn.run(f'ps -p {pid} -o pid=', warn=True, hide=True)
-        is_running = ps_result.ok
-
-        # Read status file
-        status_result = self.conn.run(
-            f'cat {remote_path}/status.txt 2>/dev/null || echo "NO_STATUS"',
-            hide=True, warn=True
-        )
-        status_lines = status_result.stdout.strip().split('\n')
+        is_running, status_lines = self._read_remote_state(job_info)
 
         status = self._infer_status(job_info, is_running, status_lines)
 
         # Update local DB. Lock held only over the in-memory mutation
         # — not over the SSH round-trip above — so concurrent polls
-        # don't serialize on each other's network latency. Stamp
-        # finished_at the first time we observe a terminal state so
-        # runtime can freeze instead of growing on every later check.
-        finished_at = None
+        # don't serialize on each other's network latency.
         with self._mutate_job_db() as db:
             entry = db.get(job_id)
             if entry is not None:
                 entry['status'] = status
                 entry['last_checked'] = datetime.now().isoformat()
-                if status in self._TERMINAL_STATES and not entry.get('finished_at'):
-                    entry['finished_at'] = datetime.now().isoformat()
-                finished_at = entry.get('finished_at')
 
-        runtime = self._compute_runtime(job_info, status, status_lines, finished_at)
+        runtime = self._compute_runtime(job_info, status, status_lines)
 
         return {
             'job_id': job_id,
@@ -1123,17 +1166,7 @@ class RemoteJobManager:
         log_file = self._resolve_log_file(job_info)
         log_operations = self._resolve_log_operations(job_info)
 
-        # Check process
-        pid = job_info['pid']
-        ps_result = self.conn.run(f'ps -p {pid} -o pid=', warn=True, hide=True)
-        is_running = ps_result.ok
-
-        # Read status file
-        status_result = self.conn.run(
-            f'cat {remote_path}/status.txt 2>/dev/null || echo "NO_STATUS"',
-            hide=True, warn=True
-        )
-        status_lines = status_result.stdout.strip().split('\n')
+        is_running, status_lines = self._read_remote_state(job_info)
 
         status = self._infer_status(job_info, is_running, status_lines)
 
@@ -1196,17 +1229,13 @@ class RemoteJobManager:
 
         # Update local DB. Same locking discipline as `status()` —
         # lock only the in-memory mutation, not the SSH calls above.
-        finished_at = None
         with self._mutate_job_db() as db:
             entry = db.get(job_id)
             if entry is not None:
                 entry['status'] = status
                 entry['last_checked'] = datetime.now().isoformat()
-                if status in self._TERMINAL_STATES and not entry.get('finished_at'):
-                    entry['finished_at'] = datetime.now().isoformat()
-                finished_at = entry.get('finished_at')
 
-        runtime = self._compute_runtime(job_info, status, status_lines, finished_at)
+        runtime = self._compute_runtime(job_info, status, status_lines)
 
         return {
             'job_id': job_id,
@@ -1431,31 +1460,95 @@ class RemoteJobManager:
 
     # ── Wait ────────────────────────────────────────────────────────
 
-    def _reconnect(self):
-        """Tear down and rebuild the SSH connection.
+    # How long `wait()` keeps trying to reach the server, in seconds.
+    _MAX_OUTAGE_SECONDS = 600
 
-        A long-lived poll loop holds one connection for the job's whole
-        duration; a transient network blip (e.g. ``Can't assign requested
-        address``) otherwise kills it. Closing and reopening gets a fresh
-        transport without rebuilding the manager.
+    @staticmethod
+    def _is_connection_drop(error: Exception) -> bool:
+        """True for errors that reconnecting could fix.
+
+        A refused login or a changed host key is not one of them: retrying
+        can't help, and repeated failed logins can lock an account.
         """
-        try:
-            self.conn.close()
-        except Exception:  # noqa: BLE001 — closing a dead conn is best-effort
-            pass
-        self.conn.open()
+        from paramiko.ssh_exception import (
+            AuthenticationException, BadHostKeyException, SSHException)
 
-    # Connection errors worth a reconnect+retry rather than aborting a wait.
-    def _transient_conn_errors(self):
-        try:
-            from paramiko.ssh_exception import SSHException
-            return (OSError, EOFError, SSHException)
-        except Exception:  # noqa: BLE001 — paramiko always present via fabric
-            return (OSError, EOFError)
+        # FileNotFoundError and PermissionError are problems with local
+        # files, such as the SSH key.
+        if isinstance(error, (AuthenticationException, BadHostKeyException,
+                              FileNotFoundError, PermissionError)):
+            return False
+        if 'No authentication methods available' in str(error):
+            return False
+        return isinstance(error, (OSError, EOFError, SSHException))
+
+    def _retry_dropped(self, check, job_id: str, verbose: bool,
+                       max_outage: float):
+        """Return check(), reconnecting for up to `max_outage` seconds.
+
+        The remote job runs under nohup, so losing the connection affects
+        only the polling. Waits 5 s after the first failure, doubling up
+        to 60 s.
+        """
+        dropped_at = None
+        delay = 5
+        while True:
+            try:
+                return check()
+            except Exception as e:
+                if not self._is_connection_drop(e):
+                    raise
+                reason = str(e) or type(e).__name__  # EOFError has no text
+                now = time.monotonic()
+                if dropped_at is None:
+                    dropped_at = now
+                if now - dropped_at >= max_outage:
+                    raise ConnectionError(
+                        f"Lost contact with the server for "
+                        f"{max_outage / 60:g} minutes ({reason}). Job {job_id} may "
+                        f"still be running: check it with `beak status {job_id}`."
+                    ) from e
+                if verbose:
+                    print(f"  Connection dropped ({reason}). Retrying in {delay} s; "
+                          "the job is not affected.")
+                try:
+                    self.conn.close()  # the next command opens a new one
+                except Exception:  # noqa: BLE001 — it is already broken
+                    pass
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+
+    def _poll_until_finished(self, job_id: str, check_interval: float,
+                             verbose: bool, label: str,
+                             max_outage: Optional[float] = None) -> Dict:
+        """Poll until the job ends and return its last status() dict."""
+        if max_outage is None:
+            max_outage = self._MAX_OUTAGE_SECONDS
+        if verbose:
+            print(f"Waiting for {label.lower()} {job_id}...")
+
+        while True:
+            info = self._retry_dropped(lambda: self.status(job_id), job_id,
+                                       verbose, max_outage)
+            status = info['status']
+            runtime = info.get('runtime', 'unknown')
+            if verbose:
+                print(f"  [{runtime}] {status}")
+            if status in self._TERMINAL_STATES or status == 'UNKNOWN':
+                break
+            time.sleep(check_interval)
+
+        if verbose:
+            if status == 'COMPLETED':
+                took = '' if runtime == 'unknown' else f" in {runtime}"
+                print(f"✓ {label} completed{took}")
+            else:
+                print(f"✗ {label} {status.lower()}")
+        return info
 
     def wait(self, job_id: str, check_interval: int = 30,
              verbose: bool = True, show_progress: bool = False,
-             max_conn_retries: int = 5):
+             max_outage: Optional[float] = None):
         """
         Wait for job completion
 
@@ -1464,54 +1557,19 @@ class RemoteJobManager:
             check_interval: Seconds between checks
             verbose: Print updates
             show_progress: Show detailed progress (uses print_detailed_status)
-            max_conn_retries: Consecutive transient SSH failures to tolerate
-                (reconnecting between each) before giving up. The remote job
-                is unaffected by a dropped client connection, so this only
-                guards the polling loop, not the job itself.
+            max_outage: Seconds to keep reconnecting if the server can't be
+                reached (default 600). A refused login is raised immediately.
         """
         if show_progress:
-            self.print_detailed_status(job_id, watch=True)
-            return self.status(job_id)['status']
+            outage = self._MAX_OUTAGE_SECONDS if max_outage is None else max_outage
 
-        if verbose:
-            print(f"Waiting for job {job_id}...")
+            def watch():
+                self.print_detailed_status(job_id, watch=True)
+                return self.status(job_id)['status']
+            return self._retry_dropped(watch, job_id, verbose, outage)
 
-        transient = self._transient_conn_errors()
-        conn_failures = 0
-
-        while True:
-            try:
-                status_info = self.status(job_id)
-                conn_failures = 0
-            except transient as e:
-                conn_failures += 1
-                if conn_failures > max_conn_retries:
-                    raise
-                if verbose:
-                    print(f"  connection dropped ({e}); reconnecting "
-                          f"[{conn_failures}/{max_conn_retries}]...")
-                try:
-                    self._reconnect()
-                except transient:
-                    pass  # next iteration retries; job keeps running remotely
-                time.sleep(min(check_interval, 5 * conn_failures))
-                continue
-
-            if verbose:
-                print(f"  [{status_info['runtime']}] {status_info['status']}")
-
-            if status_info['status'] in ['COMPLETED', 'FAILED', 'UNKNOWN', 'CANCELLED']:
-                break
-
-            time.sleep(check_interval)
-
-        if verbose:
-            if status_info['status'] == 'COMPLETED':
-                print(f"✓ Job completed in {status_info['runtime']}")
-            else:
-                print(f"✗ Job {status_info['status'].lower()}")
-
-        return status_info['status']
+        return self._poll_until_finished(
+            job_id, check_interval, verbose, "Job", max_outage)['status']
 
     # ── List jobs ───────────────────────────────────────────────────
 

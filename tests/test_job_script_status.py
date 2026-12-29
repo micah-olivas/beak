@@ -14,7 +14,9 @@ import subprocess
 import pytest
 
 from beak.remote.align import _CMD_BUILDERS, build_align_script
-from beak.remote.base import job_script_preamble
+from beak.remote.base import RemoteJobManager, job_script_preamble
+from beak.remote.embeddings import ESMEmbeddings
+from beak.remote.pipeline import Pipeline
 from beak.remote.search import build_search_script
 from beak.remote.taxonomy import build_taxonomy_script
 
@@ -35,6 +37,15 @@ esac
 
 def _status(job_dir):
     return (job_dir / "status.txt").read_text().split()
+
+
+def _assert_ended(job_dir, expected):
+    """The job recorded one final status, plus its start and end times."""
+    lines = (job_dir / "status.txt").read_text().splitlines()
+    assert [x for x in lines if x in ("COMPLETED", "FAILED")] == [expected]
+    assert lines[-1] == expected
+    started, ended = RemoteJobManager._parse_status_epochs(lines)
+    assert started and ended and 0 <= ended - started < 60
 
 
 @pytest.fixture
@@ -62,15 +73,13 @@ def run_search(tmp_path):
 def test_successful_search_is_completed(run_search):
     proc, job = run_search()
     assert proc.returncode == 0
-    assert _status(job)[-1] == "COMPLETED"
+    _assert_ended(job, "COMPLETED")
     assert (job / "results.m8").exists()
 
 
 def test_failed_search_is_failed_not_completed(run_search):
     proc, job = run_search(FAIL_SEARCH="1")
-    status = _status(job)
-    assert status[-1] == "FAILED"
-    assert "COMPLETED" not in status
+    _assert_ended(job, "FAILED")
     assert proc.returncode != 0
     assert not (job / "results.m8").exists()
     assert not (job / "tmp").exists()
@@ -124,7 +133,7 @@ def test_taxonomy_status_and_cleanup(tmp_path, fail, expected):
     (job / "query.fasta").write_text(">q\nMAEGNTL\n")
     _run_with_fake(tmp_path, "mmseqs", FAKE_TAXONOMY, build_taxonomy_script(
         str(job), str(job / "query.fasta"), str(tmp_path / "db"), ""), FAIL=fail)
-    assert {"COMPLETED", "FAILED"} & set(_status(job)) == {expected}
+    _assert_ended(job, expected)
     assert (job / "results.tsv").exists() == (not fail)
     # Scratch is deleted whether or not the job succeeded.
     left = {p.name for p in job.iterdir()}
@@ -152,4 +161,63 @@ def test_align_status(tmp_path, fail, expected):
     _run_with_fake(tmp_path, "clustalo", FAKE_CLUSTALO, build_align_script(
         str(job), str(job / "input.fasta"), filtered, out, log,
         "Clustal Omega", cmd), FAIL=fail)
-    assert {"COMPLETED", "FAILED"} & set(_status(job)) == {expected}
+    _assert_ended(job, expected)
+
+
+def test_align_without_sequences_is_failed(tmp_path):
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "input.fasta").write_text("")
+    filtered, out, log = (str(job / n) for n in ("f.fasta", "a.fasta", "log"))
+    _run_with_fake(tmp_path, "clustalo", FAKE_CLUSTALO, build_align_script(
+        str(job), str(job / "input.fasta"), filtered, out, log,
+        "Clustal Omega", "true"))
+    _assert_ended(job, "FAILED")
+
+
+# `exec -T embeddings true` is the readiness check; the other exec is the run.
+FAKE_DOCKER = """#!/bin/bash
+[ "${!#}" = "true" ] && exit 0
+[ -n "$FAIL" ] && exit 3
+exit 0
+"""
+
+
+@pytest.mark.parametrize("fail,expected", [("", "COMPLETED"), ("1", "FAILED")])
+def test_embeddings_status(tmp_path, fail, expected):
+    job = tmp_path / "job"
+    job.mkdir()
+    m = ESMEmbeddings.__new__(ESMEmbeddings)
+    m._resolve_docker_dir = lambda: (str(tmp_path), "beak", False)
+    _run_with_fake(tmp_path, "docker", FAKE_DOCKER, m._generate_job_script(
+        str(job), str(job / "input.fasta"), "esm2_t6_8M_UR50D", [-1],
+        True, False, 0), FAIL=fail)
+    _assert_ended(job, expected)
+    assert ("(exit 3)" in (job / "status.txt").read_text()) == bool(fail)
+
+
+FAKE_PIPELINE_MMSEQS = """#!/bin/bash
+case "$1" in
+  search) mkdir -p "$5"; [ -z "$FAIL" ] ;;
+  result2flat) echo ">hit" > "$5" ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("fail,expected", [("", "COMPLETED"), ("1", "FAILED")])
+def test_pipeline_status_and_cleanup(tmp_path, fail, expected):
+    job = tmp_path / "job"
+    job.mkdir()
+    query = job / "input.fasta"
+    query.write_text(">q\nMAEGNTL\n")
+    m = Pipeline.__new__(Pipeline)
+    m.steps, m.initial_input = [], None
+    m.DB_BASE_PATH = str(tmp_path)
+    m.search(str(query), database="swissprot")
+    # macOS ships bash 3.2, which has no associative arrays. One key is
+    # stored, so a plain array behaves the same here.
+    script = m._generate_pipeline_script("j", str(job)).replace(
+        "declare -A CONTEXT", "CONTEXT=()")
+    _run_with_fake(tmp_path, "mmseqs", FAKE_PIPELINE_MMSEQS, script, FAIL=fail)
+    _assert_ended(job, expected)
+    assert not (job / "01_search" / "tmp").exists()
