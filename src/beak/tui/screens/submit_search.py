@@ -229,6 +229,17 @@ class SubmitSearchModal(ModalScreen[Optional[str]]):
                 "search_database": db,
             })
             self._project.set_active_set(set_name)
+            # keep the search settings in the manifest, not only in jobs.json
+            # The job is already running, so a failure here is only a warning.
+            try:
+                self._project.record_job_provenance(set_name, "search", job_id)
+            except Exception as e:  # noqa: BLE001
+                self.app.call_from_thread(
+                    self.app.notify,
+                    f"Job {job_id} submitted, but its settings weren't saved: {e}",
+                    severity="warning",
+                    timeout=8,
+                )
         except Exception as e:  # noqa: BLE001
             self.app.call_from_thread(
                 self._set_status, f"[red]{type(e).__name__}: {e}[/red]"

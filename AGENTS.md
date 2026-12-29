@@ -11,23 +11,23 @@ supported path until it lands.
 
 ## Environment
 
-BEAK runs from a project-local virtualenv at `.venv/`. There is no activation
-step for an agent — invoke the interpreter and CLI by path so every call uses
-the right environment regardless of shell state:
+BEAK develops with [uv](https://docs.astral.sh/uv/), which manages a
+project-local virtualenv at `.venv/` (Python 3.11, pinned in `.python-version`).
+There is no activation step for an agent — prefix commands with `uv run` so every
+call uses the project venv regardless of shell state:
 
 ```bash
-# One-time setup (Python >= 3.8; 3.11 recommended)
-python3.11 -m venv .venv
-./.venv/bin/pip install -e ".[dev]"
+# One-time setup — creates .venv/ and installs beak editable + dev deps
+uv sync --extra dev
 
-# Thereafter, always invoke by path — never bare `python`/`beak`, which may
+# Thereafter, prefix with `uv run` — never bare `python`/`beak`, which may
 # resolve to an unrelated system or conda interpreter:
-./.venv/bin/beak doctor
-./.venv/bin/python -m pytest tests/ -q
+uv run beak doctor
+uv run pytest tests/ -q
 ```
 
-Do not rely on `conda activate` or a globally-installed `beak`; the `.venv`
-paths above are the supported entry points.
+Do not rely on `conda activate` or a globally-installed `beak`. `uv run` (or the
+`./.venv/bin/beak` path it manages) is the supported entry point.
 
 ## The loop (machine mode)
 
@@ -41,6 +41,7 @@ offline before committing remote compute). `--json` works either per-command
 # 1. Preflight — confirm the remote is configured and reachable
 beak config show                 # is a host/user set?
 beak doctor --json               # {ok, tools, databases, disk, pfam}; exit 0 if ok, 1 if not
+#   .databases.entries.<alias>.usable is true if MMseqs2 can search that database
 # Gate the rest on `.ok` (or on `$? == 0`) before spending remote compute.
 
 # 2. Submit + block + parse — one call, one JSON object on stdout
@@ -169,6 +170,8 @@ The remote is shared. Be a considerate neighbor:
 ```
 Preflight   beak config show          # current config
             beak doctor --json        # {ok, tools, databases, disk, pfam}; nonzero exit if not ok
+            beak doctor --af2 --json  # adds {af2}; slow (imports JAX), own af2.ok
+            beak setup af2 [--status|--dry-run] [--home P] [--cudnn-dir P]
 
 Submit      beak search <fa> --db <alias> [--name N] [--preset default|close|broad|twilight]
             beak taxonomy <fa> --db <alias> [--name N]
@@ -184,6 +187,7 @@ Fetch       beak results <id> --json   # JSON of downloaded result paths
 
 Projects    beak project init <name> (--uniprot <id> | --sequence <fa>) --json
             beak project list --json   # array of project summaries
+            beak project import <name> <csv> --values <cols> --json   # --dry-run checks the file only
             beak project status <name> --json   # target + per-layer state + sizes
 
 Avoid       beak ui, --watch, --follow, beak config init   # interactive / never-return
@@ -214,6 +218,26 @@ sees the failure. Commands that already emitted a result object (`status
 --json`, a failed `--wait`) just set the exit code and print nothing further.
 
 ## Machine-output coverage
+
+`beak doctor --af2` probes a remote AlphaFold2 / localcolabfold install. It is
+opt-in because it imports JAX (seconds, not milliseconds) to resolve the real
+backend — worth paying, because AF2's characteristic failure is silent: when
+JAX cannot load a new enough cuDNN it warns once and runs every prediction on
+CPU. The probe reports `af2.ok` separately and never changes the top-level
+`ok`, so existing preflight gating is unaffected. Each reported issue carries
+its own remedy.
+
+`beak setup af2` makes that install reproducible for a second user. It
+discovers an existing localcolabfold and cuDNN override rather than assuming
+one layout, and **reuses a shared cuDNN copy when it finds one** — the
+override is ~700 MB, so a per-user copy on a ten-user box is 7 GB of
+identical bytes. It then writes per-user wrapper scripts carrying the three
+environment fixes AF2 needs. Everything it does is additive, confined to
+`$HOME`, and never uses sudo. `--status` and `--dry-run` inspect without
+changing anything; re-running is a no-op once wrappers are current.
+
+Point several users at one copy by setting `[af2] cudnn_dir` in
+`~/.beak/config.toml`, or by passing `--cudnn-dir`.
 
 Every agent-relevant command now takes `--json`: `doctor` (preflight), the four
 submit commands (with `--wait` / `--dry-run` / `--reuse`), `status`, `jobs`,

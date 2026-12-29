@@ -79,8 +79,8 @@ class Pipeline(RemoteJobManager):
     JOB_TYPE = 'pipeline'
     LOG_FILE = 'nohup.out'
 
-    def __init__(self, host: str, user: str, key_path: Optional[str] = None,
-                 remote_job_dir: Optional[str] = None, connection=None):
+    def __init__(self, host: Optional[str] = None, user: Optional[str] = None,
+                 key_path: Optional[str] = None, remote_job_dir: Optional[str] = None, connection=None):
         super().__init__(host, user, key_path, remote_job_dir, connection)
         self.steps: List[PipelineStep] = []
         self.initial_input = None

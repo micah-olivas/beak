@@ -15,6 +15,29 @@ from datetime import datetime, timedelta
 from typing import Dict, Optional
 
 
+def job_script_preamble(remote_job_path: str, cleanup: str = "") -> str:
+    """Shell lines that make a job script record FAILED on any error.
+
+    `set -e` alone is not enough: beak's scripts pipe tools through
+    `tee`, and without `pipefail` a pipeline's exit status is tee's, so a
+    failed `mmseqs search` read as success. The ERR trap writes FAILED
+    before `set -e` exits, so a crash never leaves status.txt at RUNNING.
+    Commands in an `if` test or an `||` list don't fire the trap, so
+    deliberate best-effort steps (`cmd || echo skipped`) still work.
+
+    `cleanup` is a space-separated list of paths or globs to delete on
+    failure. Scratch such as the MMseqs2 tmp dir can be very large, and the
+    script's own cleanup at the end never runs once `set -e` exits.
+    """
+    remove = f"; rm -rf {cleanup}" if cleanup else ""
+    status = f"{remote_job_path}/status.txt"
+    return (
+        "set -eo pipefail\n"
+        f"trap 'echo \"Job failed: $(date)\" >> {status}; "
+        f"echo FAILED >> {status}{remove}' ERR\n"
+    )
+
+
 # Per-process lock guarding `~/.beak/jobs.json`. Multiple worker threads
 # (status polls, submits, pulls) all read-modify-write this file; without
 # serialization two writers could clobber each other's updates. Module-
@@ -89,6 +112,97 @@ def _parse_load_probe(loadavg_out, nproc_out, mem_out, gpu_out):
     return load
 
 
+INDEX_STATES = frozenset({'present', 'absent', 'incomplete'})
+DB_STATES = frozenset({'ready', 'fasta', 'incomplete', 'empty'})
+
+
+def _int_or_none(s: str) -> Optional[int]:
+    s = s.strip()
+    return int(s) if s.isdigit() else None
+
+
+def _parse_db_probe(stdout: str) -> Dict[str, Dict]:
+    """Parse the tab-separated database probe emitted by probe_databases().
+
+    Each row is `<alias>\\t<found>\\t<has_taxonomy>`, optionally followed by
+    `\\t<db_mtime>\\t<index>\\t<index_mtime>\\t<index_bytes>` and then
+    `\\t<state>`. The two flags are "1"/"0", mtimes are epoch seconds,
+    `index` is one of INDEX_STATES and `state` one of DB_STATES. Empty
+    numeric fields mean "unknown" and parse to None.
+
+    Pure (no I/O) so it is unit-testable. A malformed row is skipped rather
+    than guessed at — a missing alias reads as "not probed" downstream,
+    which is safer than reporting a database as present.
+
+    `index_stale` is True when the database is newer than its precomputed
+    MMseqs2 index, which then needs rebuilding (`mmseqs createindex`).
+    `usable` is True only when MMseqs2 has the files it needs to search the
+    database, and None when that wasn't probed.
+    """
+    entries = {}
+    for line in (stdout or '').splitlines():
+        # Only strip the line ending: trailing fields may legitimately be
+        # empty, and strip() would eat their tab separators.
+        fields = line.rstrip('\r\n').split('\t')
+        if len(fields) not in (3, 7, 8):
+            continue
+        alias, found, has_tax = fields[:3]
+        if not alias.strip():
+            continue
+        entry = {'found': found == '1', 'has_taxonomy': has_tax == '1'}
+        if len(fields) >= 7:
+            db_mtime, index, index_mtime, index_bytes = fields[3:7]
+            index = index.strip()
+            entry['db_mtime'] = _int_or_none(db_mtime)
+            entry['index'] = index if index in INDEX_STATES else None
+            entry['index_mtime'] = _int_or_none(index_mtime)
+            entry['index_size'] = _int_or_none(index_bytes)
+            entry['index_stale'] = (
+                entry['index'] == 'present'
+                and entry['db_mtime'] is not None
+                and entry['index_mtime'] is not None
+                and entry['db_mtime'] > entry['index_mtime']
+            )
+        if len(fields) == 8:
+            state = fields[7].strip()
+            entry['state'] = state if state in DB_STATES else None
+            entry['usable'] = entry['state'] == 'ready'
+        entries[alias.strip()] = entry
+    return entries
+
+
+# Shell function run once per alias by probe_databases(): emits one
+# 8-field row for _parse_db_probe(). `mmseqs createindex <db>` writes
+# `<db>.idx` (or `<db>.idx.0`, `.1`, … when split), `<db>.idx.index`, and
+# `<db>.idx.dbtype` last, so the dbtype file marks a finished build and its
+# mtime is the date of indexing. Index files without it are a build in
+# progress or an abandoned one. Sizes come from `stat` on the handful of
+# index files, never `du` on the database directory.
+#
+# `<db>.dbtype` and `<db>.index` are what make `<db>` an MMseqs2 database. A
+# file with neither, starting with `>`, is a FASTA that was never converted;
+# anything else without them is an interrupted build. An empty `<db>.index`
+# means the database holds no sequences.
+_DB_PROBE_FN = (
+    '_bkdb() { d=$2; f=0; [ -e "$d" ] && f=1; '
+    't=0; [ -e "${d}_taxonomy" ] && t=1; '
+    'dm=$(stat -c %Y "$d" 2>/dev/null); s=absent; im=; sz=; '
+    'if [ -e "$d.idx.dbtype" ] && [ -e "$d.idx.index" ] '
+    '&& { [ -e "$d.idx" ] || [ -e "$d.idx.0" ]; }; then '
+    's=present; im=$(stat -c %Y "$d.idx.dbtype" 2>/dev/null); '
+    'elif ls -d "$d".idx* >/dev/null 2>&1; then s=incomplete; fi; '
+    'if [ "$s" != absent ]; then '
+    "sz=$(stat -c %s \"$d\".idx* 2>/dev/null | awk '{s+=$1} END {print s}'); fi; "
+    'u=; if [ "$f" = 1 ]; then u=incomplete; '
+    'if [ -e "$d.dbtype" ] && [ -e "$d.index" ]; then '
+    'u=empty; [ -s "$d.index" ] && u=ready; '
+    'elif [ ! -e "$d.dbtype" ] && [ ! -e "$d.index" ] '
+    '&& [ "$(head -c 1 "$d" 2>/dev/null)" = ">" ]; then u=fasta; fi; fi; '
+    "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' "
+    '"$1" "$f" "$t" "$dm" "$s" "$im" "$sz" "$u"; }'
+)
+
+
 class RemoteJobManager:
     """Base class for remote job management.
 
@@ -97,6 +211,8 @@ class RemoteJobManager:
         LOG_FILE: str - name of the log file (e.g., 'mmseqs.log')
         LOG_OPERATIONS: list - keyword/label pairs for progress parsing
         AVAILABLE_DBS: dict - database alias -> filename mapping (optional)
+        NUCLEOTIDE_DBS: frozenset - aliases in AVAILABLE_DBS holding
+            nucleotide rather than protein sequences (optional)
     """
 
     # Subclass overrides
@@ -104,6 +220,7 @@ class RemoteJobManager:
     LOG_FILE = 'job.log'
     LOG_OPERATIONS = []
     AVAILABLE_DBS = {}
+    NUCLEOTIDE_DBS = frozenset()
 
     LOCAL_PROJECTS_DIR = Path.home() / "beak_projects"
     DB_BASE_PATH = "/srv/protein_sequence_databases"
@@ -218,6 +335,24 @@ class RemoteJobManager:
         'hmmpress': {'needed_by': 'pfam (database setup)', 'install': 'http://hmmer.org/'},
     }
 
+    # Tool → functional category, used to group the `doctor` table. Lives next
+    # to the tool tables so a new tool gets categorized at the same time it
+    # gets a version probe. Anything unlisted falls back to 'other' rather
+    # than being dropped from the report.
+    TOOL_CATEGORIES = {
+        'mmseqs':   'search',
+        'clustalo': 'align',
+        'mafft':    'align',
+        'muscle':   'align',
+        'iqtree2':  'tree',
+        'iqtree':   'tree',
+        'hmmscan':  'profile',
+        'hmmpress': 'profile',
+        'docker':   'embeddings',
+        'python3':  'utility',
+        'seqkit':   'utility',
+    }
+
     # Per-tool version probes: (shell command, regex with one capture group).
     # Several of these tools either don't accept `--version` (muscle, hmmscan,
     # hmmpress) or print a banner instead of a clean version string (mmseqs,
@@ -284,6 +419,68 @@ class RemoteJobManager:
             version = version[:7]
         return version
 
+    def _db_entry_skeleton(self) -> Dict[str, Dict]:
+        """Every known database alias, resolved to a path, assumed absent.
+
+        The pessimistic default matters: callers that can't probe (no
+        database directory at all) still get a complete, correctly
+        categorized listing instead of an empty one.
+        """
+        return {
+            alias: {
+                'name': name,
+                'path': f"{self.DB_BASE_PATH}/{name}",
+                'found': False,
+                'has_taxonomy': False,
+                # Filled in by the probe; None means "not probed".
+                'db_mtime': None,
+                'index': None,
+                'index_mtime': None,
+                'index_size': None,
+                'index_stale': None,
+                'state': None,
+                'usable': None,
+                # MMseqs2 taxonomy needs a `<db>_taxonomy` sidecar, so
+                # taxonomy-capability is a property of the sequence db
+                # rather than a separate category of database.
+                'molecule': ('nucleotide' if alias in self.NUCLEOTIDE_DBS
+                             else 'protein'),
+            }
+            for alias, name in self.AVAILABLE_DBS.items()
+        }
+
+    def probe_databases(self) -> Dict[str, Dict]:
+        """Resolve every alias in AVAILABLE_DBS against the remote filesystem.
+
+        One SSH round trip for the whole alias list, and deliberately no
+        `du -sh`: sizing a multi-terabyte MMseqs2 database directory means
+        walking it, which is why `beak databases` (which does pay that cost)
+        is a separate command and `doctor` stays fast.
+
+        Returns {alias: {name, path, found, has_taxonomy, molecule, db_mtime,
+        index, index_mtime, index_size, index_stale, state, usable}}; see
+        _parse_db_probe for the index and state fields. Every alias is
+        present in the result; `found` is False for both "absent" and "probe
+        failed", so a caller never mistakes silence for presence.
+        """
+        import shlex
+
+        entries = self._db_entry_skeleton()
+        if not entries:
+            return entries
+
+        probes = [_DB_PROBE_FN]
+        for alias, info in entries.items():
+            probes.append(
+                f"_bkdb {shlex.quote(alias)} {shlex.quote(info['path'])}")
+
+        result = self.conn.run('; '.join(probes), hide=True, warn=True)
+        for alias, probed in _parse_db_probe(
+                result.stdout if result.ok else '').items():
+            if alias in entries:
+                entries[alias].update(probed)
+        return entries
+
     def verify_remote(self, verbose: bool = True) -> Dict:
         """
         Check which tools and databases are available on the remote server.
@@ -314,6 +511,7 @@ class RemoteJobManager:
                 'version': version or None,
                 'needed_by': info['needed_by'],
                 'install': info['install'],
+                'category': self.TOOL_CATEGORIES.get(tool, 'other'),
             }
 
             if verbose:
@@ -345,20 +543,33 @@ class RemoteJobManager:
                 hide=True, warn=True
             )
             db_names = [d for d in ls_result.stdout.strip().split('\n') if d]
+            entries = self.probe_databases()
             results['databases'] = {
                 'path': self.DB_BASE_PATH,
                 'exists': True,
+                # `count`/`names` are raw directory entries, truncated by the
+                # `head` above — an MMseqs2 db contributes several files
+                # (`.index`, `.dbtype`, `_h`, …), so this is NOT a count of
+                # usable databases. Use `entries` for that.
                 'count': len(db_names),
                 'names': db_names,
+                'entries': entries,
+                'known_found': sum(1 for e in entries.values() if e['found']),
             }
             if verbose:
-                print(f"  ✓ Database directory: {self.DB_BASE_PATH} ({len(db_names)} databases)")
+                print(f"  ✓ Database directory: {self.DB_BASE_PATH} "
+                      f"({results['databases']['known_found']} of "
+                      f"{len(entries)} known databases)")
         else:
             results['databases'] = {
                 'path': self.DB_BASE_PATH,
                 'exists': False,
                 'count': 0,
                 'names': [],
+                # No directory to probe — list the aliases as absent rather
+                # than reporting nothing at all.
+                'entries': self._db_entry_skeleton(),
+                'known_found': 0,
             }
             results['ok'] = False
             if verbose:

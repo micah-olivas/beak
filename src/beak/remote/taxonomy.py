@@ -4,7 +4,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict
 
-from .base import RemoteJobManager
+from .base import RemoteJobManager, job_script_preamble
+from .databases import DATABASES
 
 
 # MMseqs2 lineage rank-code → our column name.
@@ -97,14 +98,8 @@ class MMseqsTaxonomy(RemoteJobManager):
         ('createtsv', 'Generating results'),
     ]
 
-    AVAILABLE_DBS = {
-        'uniref90': 'UniRef90',
-        'uniref100': 'UniRef100',
-        'uniref50': 'uniref50',
-        'uniprotkb': 'UniProtKB',
-        'swissprot': 'swissprot',
-        'trembl': 'TrEMBL',
-    }
+    AVAILABLE_DBS = {alias: db.file for alias, db in DATABASES.items()
+                     if db.taxonomy}
 
     def list_databases(self) -> pd.DataFrame:
         """List available taxonomy databases on the remote server"""
@@ -229,42 +224,8 @@ class MMseqsTaxonomy(RemoteJobManager):
 
         param_str = ' '.join(param_str)
 
-        job_script = f"""#!/bin/bash
-set -e
-
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo "STARTED_EPOCH=$(date +%s)" >> {remote_job_path}/status.txt
-echo "RUNNING" >> {remote_job_path}/status.txt
-
-mmseqs createdb {remote_query} {remote_job_path}/queryDB \\
-  2>&1 | tee {remote_job_path}/mmseqs.log
-
-mmseqs taxonomy \\
-  {remote_job_path}/queryDB \\
-  {db_path} \\
-  {remote_job_path}/taxonomyResult \\
-  {remote_job_path}/tmp \\
-  {param_str} \\
-  2>&1 | tee -a {remote_job_path}/mmseqs.log
-
-mmseqs createtsv \\
-  {remote_job_path}/queryDB \\
-  {remote_job_path}/taxonomyResult \\
-  {remote_job_path}/results.tsv \\
-  2>&1 | tee -a {remote_job_path}/mmseqs.log
-
-if [ $? -eq 0 ]; then
-    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
-    echo "ENDED_EPOCH=$(date +%s)" >> {remote_job_path}/status.txt
-    echo "COMPLETED" >> {remote_job_path}/status.txt
-else
-    echo "Job failed: $(date)" >> {remote_job_path}/status.txt
-    echo "ENDED_EPOCH=$(date +%s)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
-fi
-
-rm -rf {remote_job_path}/tmp {remote_job_path}/queryDB* {remote_job_path}/taxonomyResult*
-"""
+        job_script = build_taxonomy_script(
+            remote_job_path, remote_query, db_path, param_str)
 
         script_path = f"{remote_job_path}/run.sh"
         self.conn.put(
@@ -379,3 +340,46 @@ rm -rf {remote_job_path}/tmp {remote_job_path}/queryDB* {remote_job_path}/taxono
             df = self.parse_taxonomy_lineage(df)
 
         return df
+
+
+def build_taxonomy_script(remote_job_path: str, remote_query: str,
+                          db_path: str, param_str: str) -> str:
+    """The bash script a taxonomy job runs on the remote.
+
+    Writes COMPLETED to status.txt only when results.tsv exists, and FAILED
+    on any error. Intermediate databases are deleted either way.
+    """
+    scratch = (f"{remote_job_path}/tmp {remote_job_path}/queryDB* "
+               f"{remote_job_path}/taxonomyResult*")
+    return f"""#!/bin/bash
+{job_script_preamble(remote_job_path, cleanup=scratch)}
+echo "Job started: $(date)" > {remote_job_path}/status.txt
+echo "RUNNING" >> {remote_job_path}/status.txt
+
+mmseqs createdb {remote_query} {remote_job_path}/queryDB \\
+  2>&1 | tee {remote_job_path}/mmseqs.log
+
+mmseqs taxonomy \\
+  {remote_job_path}/queryDB \\
+  {db_path} \\
+  {remote_job_path}/taxonomyResult \\
+  {remote_job_path}/tmp \\
+  {param_str} \\
+  2>&1 | tee -a {remote_job_path}/mmseqs.log
+
+mmseqs createtsv \\
+  {remote_job_path}/queryDB \\
+  {remote_job_path}/taxonomyResult \\
+  {remote_job_path}/results.tsv \\
+  2>&1 | tee -a {remote_job_path}/mmseqs.log
+
+if [ -f {remote_job_path}/results.tsv ]; then
+    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
+    echo "COMPLETED" >> {remote_job_path}/status.txt
+else
+    echo "Job failed: $(date) (no results.tsv)" >> {remote_job_path}/status.txt
+    echo "FAILED" >> {remote_job_path}/status.txt
+fi
+
+rm -rf {scratch}
+"""

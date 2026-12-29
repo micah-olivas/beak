@@ -68,6 +68,15 @@ class BeakProjectError(Exception):
     pass
 
 
+def _drop_none(value):
+    """Remove None from nested dicts and lists; TOML has no null."""
+    if isinstance(value, dict):
+        return {k: _drop_none(v) for k, v in value.items() if v is not None}
+    if isinstance(value, (list, tuple)):
+        return [_drop_none(v) for v in value if v is not None]
+    return value
+
+
 class BeakProject:
     """Handle to a project on disk. Cheap to construct — does not read I/O."""
 
@@ -683,6 +692,38 @@ class BeakProject:
             if "active" not in homologs:
                 homologs["active"] = name
 
+    def record_job_provenance(self, set_name: str, kind: str, job_id: str,
+                              jobs_db: Optional[Path] = None) -> bool:
+        """Copy a job's settings into the set's manifest entry.
+
+        The manifest otherwise keeps only the job id, and the settings
+        live in ``~/.beak/jobs.json`` and the remote job dir, both of
+        which get cleaned up. This writes the job's database, preset,
+        algorithm and full parameters to
+        ``homologs.sets[<set_name>].remote.<kind>_job`` so the layer's
+        provenance survives. ``kind`` is ``"search"`` or ``"align"``.
+        Returns False (and writes nothing) if the job isn't in jobs.json.
+        """
+        db_path = Path(jobs_db) if jobs_db else Path.home() / ".beak" / "jobs.json"
+        try:
+            info = json.loads(db_path.read_text()).get(job_id)
+        except (OSError, ValueError):
+            info = None
+        if not info:
+            return False
+        keys = ("job_type", "name", "database", "database_path", "preset",
+                "algorithm", "parameters", "submitted_at", "remote_path")
+        record = _drop_none({k: info.get(k) for k in keys})
+        record["job_id"] = job_id
+        with self.mutate() as m:
+            for s in (m.get("homologs") or {}).get("sets") or []:
+                if s.get("name") == set_name:
+                    remote = dict(s.get("remote") or {})
+                    remote[f"{kind}_job"] = record
+                    s["remote"] = remote
+                    return True
+        return False
+
     # ---- multi-model, multi-set embeddings ----
     #
     # Embeddings are keyed by the *pair* (homolog set, model) so a
@@ -1008,6 +1049,23 @@ class BeakProject:
         if not self.path.exists():
             return 0
         return sum(p.stat().st_size for p in self.path.rglob("*") if p.is_file())
+
+    # ---- experiments ----
+
+    def import_experiment(self, csv_path, name: str, values, **options) -> dict:
+        """Import measurements from a CSV. See `experiments.import_experiment`."""
+        from .experiments import import_experiment
+        return import_experiment(self, csv_path, name, values, **options)
+
+    def library(self):
+        """DataFrame of the project's unique sequences."""
+        from .experiments import load_library
+        return load_library(self)
+
+    def measurements(self, *names: str):
+        """DataFrame of measurements, from all experiments unless named."""
+        from .experiments import load_measurements
+        return load_measurements(self, names or None)
 
     def disk_usage_by_layer(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
