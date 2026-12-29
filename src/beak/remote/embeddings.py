@@ -4,7 +4,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List
 
-from .base import RemoteJobManager
+from .base import RemoteJobManager, job_script_preamble
 
 
 class ESMEmbeddings(RemoteJobManager):
@@ -627,14 +627,10 @@ class ESMEmbeddings(RemoteJobManager):
         else:
             container_python = "python"
 
-        # set -o pipefail is critical: without it, `exec | tee` swallows the
-        # exec exit code (tee is always 0) and the script wrongly writes
-        # COMPLETED when the container exec actually failed.
+        # The `|| EXIT_CODE=` keeps the ERR trap from firing on a failed
+        # exec, so the script can record the exit code before it stops.
         script = f"""#!/bin/bash
-set -eo pipefail
-
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo 'RUNNING' >> {remote_job_path}/status.txt
+{job_script_preamble(remote_job_path)}
 
 mkdir -p {output_dir}
 
@@ -653,12 +649,11 @@ done
 if [ "$READY" != "true" ]; then
     echo "Container 'embeddings' was not ready for exec after 60s" \\
         | tee -a {remote_job_path}/esm.log
-    echo "Job failed: $(date)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "container not ready"
     exit 1
 fi
 
-set +e
+EXIT_CODE=0
 docker compose --project-name {project_name} exec -T embeddings {container_python} /app/generate_embeddings.py \\
   --input {remote_input} \\
   --output {output_dir} \\
@@ -667,16 +662,12 @@ docker compose --project-name {project_name} exec -T embeddings {container_pytho
   {mean_flag} \\
   {tok_flag} \\
   --gpu {gpu_id} \\
-  2>&1 | tee {remote_job_path}/esm.log
-EXIT_CODE=${{PIPESTATUS[0]}}
-set -e
+  2>&1 | tee {remote_job_path}/esm.log || EXIT_CODE=${{PIPESTATUS[0]}}
 
 if [ "$EXIT_CODE" -eq 0 ]; then
-    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
-    echo "COMPLETED" >> {remote_job_path}/status.txt
+    record_end COMPLETED
 else
-    echo "Job failed: $(date) (exit $EXIT_CODE)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "exit $EXIT_CODE"
     exit $EXIT_CODE
 fi
 """

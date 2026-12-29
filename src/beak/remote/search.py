@@ -496,9 +496,6 @@ def build_search_script(remote_job_path: str, remote_query: str,
     """
     return f"""#!/bin/bash
 {job_script_preamble(remote_job_path, cleanup=f"{remote_job_path}/tmp")}
-# Job metadata
-echo "Job started: $(date)" > {remote_job_path}/status.txt
-echo 'RUNNING' >> {remote_job_path}/status.txt
 
 # Create query database
 mmseqs createdb {remote_query} {remote_job_path}/queryDB --dbtype 1
@@ -535,11 +532,9 @@ mmseqs convertalis \\
      >> {remote_job_path}/mmseqs.log
 
 if [ -f {remote_job_path}/results.m8 ]; then
-    echo "Job completed: $(date)" >> {remote_job_path}/status.txt
-    echo "COMPLETED" >> {remote_job_path}/status.txt
+    record_end COMPLETED
 else
-    echo "Job failed: $(date) (no results.m8)" >> {remote_job_path}/status.txt
-    echo "FAILED" >> {remote_job_path}/status.txt
+    record_end FAILED "no results.m8"
 fi
 
 rm -rf {remote_job_path}/tmp

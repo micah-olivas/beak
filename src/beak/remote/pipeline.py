@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Optional, Dict, List, Any, Callable
 import pandas as pd
 
-from .base import RemoteJobManager
+from .base import RemoteJobManager, job_script_preamble
 from .pipeline_scripts import (
     generate_search_commands,
     generate_filter_commands,
@@ -300,12 +300,7 @@ class Pipeline(RemoteJobManager):
         
         script_parts = [
             "#!/bin/bash",
-            "set -e",
-            "",
-            "# Pipeline execution script",
-            f"echo \"Pipeline started: $(date)\" > {remote_path}/status.txt",
-            f"echo 'RUNNING' >> {remote_path}/status.txt",
-            "",
+            job_script_preamble(remote_path, cleanup=f"{remote_path}/*/tmp"),
             "# Initialize context",
             "declare -A CONTEXT",
             ""
@@ -381,11 +376,7 @@ class Pipeline(RemoteJobManager):
             script_parts.append("")
         
         # Finalize
-        script_parts.extend([
-            "# Pipeline completed",
-            f"echo \"Pipeline completed: $(date)\" >> {remote_path}/status.txt",
-            f"echo 'COMPLETED' >> {remote_path}/status.txt"
-        ])
+        script_parts.append("record_end COMPLETED")
         
         return "\n".join(script_parts)
 
@@ -872,7 +863,8 @@ class Pipeline(RemoteJobManager):
         else:
             raise ValueError(f"No results found for step {step_number}")
 
-    def wait(self, job_id: str, check_interval: int = 30, verbose: bool = True, download: bool = True):
+    def wait(self, job_id: str, check_interval: int = 30, verbose: bool = True,
+             download: bool = True, max_outage: Optional[float] = None):
         """
         Wait for pipeline to complete and optionally download results
         
@@ -881,29 +873,14 @@ class Pipeline(RemoteJobManager):
             check_interval: Seconds between checks
             verbose: Print progress updates
             download: Automatically download results when complete
+            max_outage: Seconds to keep reconnecting if the server can't be
+                reached (default 600). A refused login is raised immediately.
         
         Returns:
             Path to project directory if download=True, else status string
         """
-        if verbose:
-            print(f"Waiting for pipeline {job_id}...")
-        
-        while True:
-            status_info = self.status(job_id)
-            
-            if verbose:
-                print(f"  [{status_info['runtime']}] {status_info['status']}")
-            
-            if status_info['status'] in ['COMPLETED', 'FAILED', 'UNKNOWN']:
-                break
-            
-            time.sleep(check_interval)
-        
-        if verbose:
-            if status_info['status'] == 'COMPLETED':
-                print(f"✓ Pipeline completed in {status_info['runtime']}")
-            else:
-                print(f"✗ Pipeline {status_info['status'].lower()}")
+        status_info = self._poll_until_finished(
+            job_id, check_interval, verbose, "Pipeline", max_outage)
         
         if download and status_info['status'] == 'COMPLETED':
             return self.get_results(job_id)
