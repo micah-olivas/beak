@@ -1,7 +1,7 @@
 import uuid
 import pandas as pd
 from pathlib import Path
-from typing import Optional, Dict, Union
+from typing import Dict, List, Optional, Union
 
 from .base import RemoteJobManager, job_script_preamble
 from .databases import DATABASES
@@ -385,12 +385,12 @@ class MMseqsSearch(RemoteJobManager):
             )
 
         print(f"Building hits.fasta for source job {job_id} on the remote...")
-        cmd = f"""
-set -e
-mmseqs createseqfiledb {db_path} {remote_path}/resultDB {remote_path}/fastaDB
-mmseqs result2flat {db_path} {db_path} {remote_path}/fastaDB {remote_fasta} --use-fasta-header
-rm -f {remote_path}/fastaDB*
-"""
+        cmd = "\n".join([
+            "set -e",
+            *hits_fasta_commands(db_path, f"{remote_path}/resultDB",
+                                 f"{remote_path}/fastaDB", remote_fasta),
+            f"rm -f {remote_path}/fastaDB*",
+        ])
         result = self.conn.run(cmd, hide=True, warn=True)
         if not result.ok:
             raise RuntimeError(
@@ -462,6 +462,25 @@ rm -f {remote_path}/fastaDB*
             return {'m8': m8_file, 'fasta': fasta_file}
 
         return m8_file
+
+
+def hits_fasta_commands(db_path: str, result_db: str, seq_db: str,
+                        output: str) -> List[str]:
+    """Commands that write the sequences of a search's hits to a FASTA file.
+
+    MMseqs2 puts a title line with no sequence before each query's hits.
+    awk drops those lines, so every entry in the file is a hit. The file gets
+    its final name last, so a half-written one is never taken for finished.
+    """
+    return [
+        f"mmseqs createseqfiledb {db_path} {result_db} {seq_db}",
+        f"mmseqs result2flat {db_path} {db_path} {seq_db} {output}.raw --use-fasta-header",
+        "awk '/^>/ {title = $0; next} "
+        "NF {if (title != \"\") print title; title = \"\"; print}' "
+        f"{output}.raw > {output}.tmp",
+        f"mv {output}.tmp {output}",
+        f"rm -f {output}.raw",
+    ]
 
 
 def build_search_script(remote_job_path: str, remote_query: str,

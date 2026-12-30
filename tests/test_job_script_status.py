@@ -31,6 +31,7 @@ case "$1" in
   convertalis)
     if [[ "$*" == *taxlineage* ]] && [ -n "$FAIL_TAX" ]; then exit 1; fi
     touch "$5" ;;
+  result2flat) touch "$5" ;;
 esac
 """
 
