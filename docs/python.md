@@ -58,3 +58,5 @@ pipe.search("query.fasta", database="uniref90")
 pipe.if_min_hits(10).then("taxonomy", database="uniref90")
 pipe.align()
 ```
+
+If a step is skipped, the next one uses the output of the last step that ran. A tree is also skipped if its alignment was.

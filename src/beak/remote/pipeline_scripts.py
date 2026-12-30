@@ -7,6 +7,13 @@ Pure string builders — no SSH, no state. The `Pipeline` class in
 from typing import List
 
 
+def _input_path(input_file: str, remote_path: str) -> str:
+    """Path a step reads: absolute, a shell variable, or in the job folder."""
+    if input_file.startswith(('/', '$')):
+        return input_file
+    return f"{remote_path}/{input_file}"
+
+
 def generate_search_commands(step, step_dir, input_file, output_name, remote_path,
                              db_base_path) -> List[str]:
     """Generate MMseqs2 search commands."""
@@ -44,7 +51,7 @@ def generate_search_commands(step, step_dir, input_file, output_name, remote_pat
 
     return [
         "# Create query database",
-        f"mmseqs createdb {remote_path}/{input_file} {step_dir}/queryDB --dbtype 1",
+        f"mmseqs createdb {_input_path(input_file, remote_path)} {step_dir}/queryDB --dbtype 1",
         "",
         "# Run MMseqs2 search",
         f"mmseqs search \\",
@@ -77,6 +84,7 @@ def generate_search_commands(step, step_dir, input_file, output_name, remote_pat
 # Runs on the server, so it uses only the standard library.
 _FILTER_SCRIPT = '''
 import re
+import sys
 
 
 def read_fasta(path):
@@ -94,7 +102,7 @@ def read_fasta(path):
         yield header, "".join(seq)
 
 
-records = list(read_fasta(INPUT))
+records = list(read_fasta(sys.argv[1]))
 total = len(records)
 
 if PARAMS["size"]:
@@ -126,16 +134,15 @@ print(f"Filtered {total} sequences to {len(records)}")
 
 def generate_filter_commands(step, step_dir, input_file, remote_path) -> List[str]:
     """Generate commands that filter a FASTA file."""
-    input_fasta = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
+    input_fasta = _input_path(input_file, remote_path)
     params = {key: step.params.get(key) for key in (
         'size', 'motif', 'remove_fragments', 'deduplicate', 'max_sequences')}
-    script = (f"INPUT = {input_fasta!r}\n"
-              f"OUTPUT = {f'{step_dir}/filtered.fasta'!r}\n"
+    script = (f"OUTPUT = {f'{step_dir}/filtered.fasta'!r}\n"
               f"PARAMS = {params!r}\n{_FILTER_SCRIPT}")
 
     return [
         f"cat > {step_dir}/filter.py << 'EOF'\n{script}EOF",
-        f"python3 {step_dir}/filter.py",
+        f"python3 {step_dir}/filter.py {input_fasta}",
         f"CONTEXT[filtered_count]=$(grep -c '^>' {step_dir}/filtered.fasta || true)"
     ]
 
@@ -145,7 +152,7 @@ def generate_taxonomy_commands(step, step_dir, input_file, remote_path,
     """Generate MMseqs2 taxonomy commands."""
     from .taxonomy import MMseqsTaxonomy
 
-    database = step.params.get('database', 'uniprotkb')
+    database = step.params.get('database') or 'uniprotkb'
     db_path = (f"{db_base_path}/{MMseqsTaxonomy.AVAILABLE_DBS[database]}"
             if database in MMseqsTaxonomy.AVAILABLE_DBS
             else database if database.startswith('/')
@@ -155,7 +162,7 @@ def generate_taxonomy_commands(step, step_dir, input_file, remote_path,
     params.extend(f"{'--' if len(k) > 1 else '-'}{k.replace('_', '-')} {v}"
                 for k, v in step.params.items() if k not in ['database', 'tax_lineage'])
 
-    input_fasta = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
+    input_fasta = _input_path(input_file, remote_path)
 
     return [
         f"mmseqs createdb {input_fasta} {step_dir}/queryDB",
@@ -169,18 +176,19 @@ def generate_align_commands(step, step_dir, input_file, remote_path) -> List[str
     """Generate alignment commands for clustalo, mafft, or muscle."""
     from .align import _CMD_BUILDERS, ALGORITHMS
 
-    algorithm = step.params.pop('algorithm', 'clustalo')
-    output_format = step.params.pop('output_format', 'fasta')
+    params = dict(step.params)  # a copy: the job record keeps the original
+    algorithm = params.pop('algorithm', 'clustalo')
+    output_format = params.pop('output_format', 'fasta')
 
     algo_info = ALGORITHMS.get(algorithm, ALGORITHMS['clustalo'])
     log_path = f"{step_dir}/{algo_info['log_file']}"
     output_path = f"{step_dir}/alignment.{output_format}"
     filtered = f"{step_dir}/filtered_input.fasta"
 
-    input_fasta = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
+    input_fasta = _input_path(input_file, remote_path)
 
     align_cmd = _CMD_BUILDERS[algorithm](
-        filtered, output_path, output_format, log_path, step.params
+        filtered, output_path, output_format, log_path, params
     )
 
     return [
@@ -201,7 +209,7 @@ def generate_align_commands(step, step_dir, input_file, remote_path) -> List[str
 
 def generate_tree_commands(step, step_dir, input_file, remote_path) -> List[str]:
     """Generate IQ-TREE commands with a safe fallback output."""
-    input_alignment = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
+    input_alignment = _input_path(input_file, remote_path)
 
     params = []
     for key, value in step.params.items():
@@ -239,7 +247,7 @@ def generate_embeddings_commands(step, step_dir, input_file, remote_path,
         docker_dir = f"{remote_job_dir}/docker"
 
     model = step.params.get('model', 'esm2_t33_650M_UR50D')
-    input_fasta = f"{remote_path}/{input_file}" if not input_file.startswith('/') else input_file
+    input_fasta = _input_path(input_file, remote_path)
     repr_layers = step.params.get('repr_layers', [-1])
     repr_layers_str = ' '.join(str(layer) for layer in repr_layers)
     embedding_flags = []

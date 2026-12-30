@@ -596,7 +596,11 @@ def _resolve_source_job_fasta(job_id: str) -> str:
         return f"{remote_path}/alignment.{fmt}"
 
     if jtype == 'pipeline':
-        return _resolve_pipeline_fasta(info)
+        import shlex
+        from ..remote.search import MMseqsSearch
+        conn = MMseqsSearch().conn
+        return _resolve_pipeline_fasta(info, exists=lambda path: conn.run(
+            f"[ -f {shlex.quote(path)} ]", hide=True, warn=True).ok)
 
     raise click.BadParameter(
         f"Can't chain embeddings from job type '{jtype}'. "
@@ -605,8 +609,10 @@ def _resolve_source_job_fasta(job_id: str) -> str:
     )
 
 
-def _resolve_pipeline_fasta(job_info: dict) -> str:
+def _resolve_pipeline_fasta(job_info: dict, exists=lambda path: True) -> str:
     """Walk a pipeline's steps in reverse and return the last FASTA it produced.
+
+    A step that was skipped leaves no file; `exists` tells which files do.
 
     Preference order (latest first):
       * align   -> {step_dir}/alignment.<format>
@@ -633,11 +639,15 @@ def _resolve_pipeline_fasta(job_info: dict) -> str:
 
         if step_type == 'align':
             fmt = (step.get('params') or {}).get('output_format', 'fasta')
-            return f"{step_dir}/alignment.{fmt}"
-        if step_type == 'filter':
-            return f"{step_dir}/filtered.fasta"
-        if step_type == 'search':
-            return f"{step_dir}/{i:02d}_search_output.fasta"
+            path = f"{step_dir}/alignment.{fmt}"
+        elif step_type == 'filter':
+            path = f"{step_dir}/filtered.fasta"
+        elif step_type == 'search':
+            path = f"{step_dir}/{i:02d}_search_output.fasta"
+        else:
+            continue
+        if exists(path):
+            return path
 
     types = [s.get('type') for s in steps]
     raise click.BadParameter(

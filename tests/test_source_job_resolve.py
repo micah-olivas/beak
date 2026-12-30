@@ -8,6 +8,7 @@ level so no connection is attempted.
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import click
 import pytest
@@ -114,8 +115,20 @@ class TestResolveSourceJobFasta:
                 ],
             },
         })
+        # The server has every file but the alignment, as if it was skipped.
+        import beak.remote.search as search_mod
+        asked = []
+
+        class FakeConnection:
+            def run(self, command, **kwargs):
+                asked.append(command)
+                return SimpleNamespace(ok='02_align' not in command)
+        monkeypatch.setattr(search_mod, 'MMseqsSearch',
+                            lambda: SimpleNamespace(conn=FakeConnection()))
         path = submit_mod._resolve_source_job_fasta('p1')
-        assert path == '/r/p1/02_align/alignment.fasta'
+        assert path == '/r/p1/01_search/01_search_output.fasta'
+        assert asked == ['[ -f /r/p1/02_align/alignment.fasta ]',
+                         '[ -f /r/p1/01_search/01_search_output.fasta ]']
 
     def test_embedding_source_rejected(self, tmp_path, monkeypatch):
         # Chaining embeddings off another embeddings job doesn't make sense
