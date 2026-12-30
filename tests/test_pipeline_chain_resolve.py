@@ -56,6 +56,14 @@ class TestResolvePipelineFasta:
         path = _resolve_pipeline_fasta(_job('search', 'filter', 'taxonomy', 'tree'))
         assert path == f"{RP}/02_filter/filtered.fasta"
 
+    def test_skipped_steps_are_passed_over(self):
+        path = _resolve_pipeline_fasta(
+            _job('search', 'filter', 'align'),
+            exists=lambda p: 'align' not in p and 'filter' not in p)
+        assert path == f"{RP}/01_search/01_search_output.fasta"
+        with pytest.raises(click.BadParameter):
+            _resolve_pipeline_fasta(_job('search'), exists=lambda p: False)
+
     def test_correct_step_index_for_deeper_pipeline(self):
         # Search is step 3; output path must reflect NN=03 in both path
         # segments.

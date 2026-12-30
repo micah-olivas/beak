@@ -305,75 +305,76 @@ class Pipeline(RemoteJobManager):
             ""
         ]
         
-        previous_output = "input.fasta"
-        search_output = None  # Track search results separately
+        # A step can be skipped, so which files are the latest is only known
+        # while the job runs. Shell variables keep track of them.
+        script_parts += [f"SEQUENCES={remote_path}/input.fasta", "ALIGNMENT=", ""]
+        aligned = False  # whether an earlier step aligns the current sequences
 
         for i, step in enumerate(self.steps, 1):
             step_dir = f"{remote_path}/{i:02d}_{step.step_type}"
-            
             script_parts.append(f"# Step {i}: {step.step_type}")
-            script_parts.append(f"mkdir -p {step_dir}")
-            
             if step.condition:
                 script_parts.append(self._condition_to_bash_guard(step))
-            
+            needs_alignment = step.step_type == 'tree' and aligned
+            if needs_alignment:
+                # Without its alignment there is nothing to build from.
+                script_parts += [
+                    'if [ -z "$ALIGNMENT" ]; then',
+                    f'echo "Skipping step {i} (tree): there is no alignment of the current sequences"',
+                    "else",
+                ]
+            script_parts.append(f"mkdir -p {step_dir}")
+
             if step.step_type == 'search':
+                name = f"{i:02d}_{step.step_type}_output"
                 script_parts.extend(generate_search_commands(
-                    step, step_dir, previous_output,
-                    f"{i:02d}_{step.step_type}_output", remote_path,
+                    step, step_dir, "$SEQUENCES", name, remote_path,
                     self.DB_BASE_PATH
                 ))
-                search_output = f"{step_dir}/{i:02d}_{step.step_type}_output.fasta"
-                previous_output = search_output
+                script_parts += [f"SEQUENCES={step_dir}/{name}.fasta", "ALIGNMENT="]
             elif step.step_type == 'filter':
-                input_for_filter = search_output or previous_output
                 script_parts.extend(generate_filter_commands(
-                    step, step_dir, input_for_filter, remote_path
+                    step, step_dir, "$SEQUENCES", remote_path
                 ))
-                previous_output = f"{step_dir}/filtered.fasta"
-                if search_output:  # Update search_output if we filtered search results
-                    search_output = f"{step_dir}/filtered.fasta"
+                script_parts += [f"SEQUENCES={step_dir}/filtered.fasta", "ALIGNMENT="]
             elif step.step_type == 'taxonomy':
-                # Taxonomy uses search output but doesn't change the sequence flow
-                input_for_tax = search_output or previous_output
                 script_parts.extend(generate_taxonomy_commands(
-                    step, step_dir, input_for_tax, remote_path,
+                    step, step_dir, "$SEQUENCES", remote_path,
                     self.DB_BASE_PATH
                 ))
-                # Don't update previous_output - taxonomy is a side branch
             elif step.step_type == 'align':
-                # Align uses search output (sequences), not taxonomy output
-                input_for_align = search_output or previous_output
-                script_parts.extend(generate_align_commands(
-                    step, step_dir, input_for_align, remote_path
-                ))
                 output_format = step.params.get('output_format', 'fasta')
-                previous_output = f"{step_dir}/alignment.{output_format}"
-            elif step.step_type == 'tree':
-                input_for_tree = previous_output
-                script_parts.extend(generate_tree_commands(
-                    step, step_dir, input_for_tree, remote_path
+                script_parts.extend(generate_align_commands(
+                    step, step_dir, "$SEQUENCES", remote_path
                 ))
-                previous_output = f"{step_dir}/tree.nwk"
+                script_parts.append(f"ALIGNMENT={step_dir}/alignment.{output_format}")
+            elif step.step_type == 'tree':
+                script_parts.extend(generate_tree_commands(
+                    step, step_dir,
+                    "$ALIGNMENT" if needs_alignment else "$SEQUENCES", remote_path
+                ))
             elif step.step_type == 'embeddings':
-                input_for_embeddings = search_output or previous_output
                 docker_dir, project_name, _ = self._resolve_docker_dir()
                 script_parts.extend(generate_embeddings_commands(
-                    step, step_dir, input_for_embeddings, remote_path,
+                    step, step_dir, "$SEQUENCES", remote_path,
                     self.remote_job_dir,
                     docker_dir=docker_dir,
                     project_name=project_name,
                 ))
-                previous_output = f"{step_dir}/embeddings/mean_embeddings.pkl"
             else:
                 raise ValueError(f"Unsupported pipeline step type: {step.step_type}")
 
-            
+            if step.step_type == 'align':
+                aligned = True
+            elif step.step_type in ('search', 'filter') and not step.condition:
+                aligned = False
+
+            if needs_alignment:
+                script_parts.append("fi")
             if step.condition:
                 script_parts.append("fi")
-            
             script_parts.append("")
-        
+
         # Finalize
         script_parts.append("record_end COMPLETED")
         
@@ -487,6 +488,7 @@ class Pipeline(RemoteJobManager):
         
         # Get overall status
         overall_status = self.status(job_id)
+        finished = overall_status['status'] == 'COMPLETED'
         
         # Check which steps have completed
         step_statuses = []
@@ -502,7 +504,7 @@ class Pipeline(RemoteJobManager):
             )
             
             if dir_check.stdout.strip() == "NOT_FOUND":
-                step_status = 'PENDING'
+                step_status = 'SKIPPED' if finished else 'PENDING'
                 details = None
             else:
                 # Check for output files to determine completion
@@ -510,7 +512,8 @@ class Pipeline(RemoteJobManager):
                     'search': 'results.m8',
                     'taxonomy': 'taxonomy.tsv',
                     'filter': 'filtered.fasta',
-                    'align': 'alignment.fasta',
+                    'align': 'alignment.' + (step_info.get('params') or {}).get(
+                        'output_format', 'fasta'),
                     'tree': 'tree.nwk',
                     'embeddings': 'embeddings/mean_embeddings.pkl'
                 }
@@ -526,7 +529,7 @@ class Pipeline(RemoteJobManager):
                     )
                     hit_count = result_check.stdout.strip()
                     
-                    if hit_count != "0":
+                    if hit_count != "0" or finished:
                         step_status = 'COMPLETED'
                         details = {'hits': int(hit_count)}
                     else:
@@ -565,7 +568,8 @@ class Pipeline(RemoteJobManager):
         stages = []
         for s in step_statuses:
             stages.append({
-                'label': f"Step {s['step']}: {s['type']}",
+                'label': f"Step {s['step']}: {s['type']}"
+                         + (" (skipped)" if s['status'] == 'SKIPPED' else ""),
                 'state': state_map.get(s['status'], 'pending'),
                 'details': s.get('details'),
             })
