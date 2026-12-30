@@ -958,6 +958,23 @@ class LayersPanel(Vertical):
             result = mgr.get_results(job_id, parse=False, download_sequences=True)
             src_fasta = Path(result["fasta"])
 
+            with open(src_fasta) as f:
+                n = sum(1 for line in f if line.startswith(">"))
+            if n == 0:
+                # Forget the job, or the set would look like its search is
+                # still running and never offer a new one.
+                remote = dict((self._project.active_set() or {}).get("remote") or {})
+                remote.pop("search_job_id", None)
+                self._project.update_active_set(remote=remote)
+                local_landed = True
+                self.app.call_from_thread(
+                    self.notify,
+                    "The search found no homologs. Try a more sensitive "
+                    "preset or a larger database.",
+                    severity="warning", timeout=10,
+                )
+                return
+
             # Files land in the active set's directory. Write to a temp
             # path + fsync + atomic rename so a crash between the rm-rf
             # of the remote scratch and the manifest write can't leave
@@ -966,9 +983,6 @@ class LayersPanel(Vertical):
             dest = homologs_dir / "sequences.fasta"
             _atomic_copy(src_fasta, dest)
             file_on_disk = True
-
-            with open(dest) as f:
-                n = sum(1 for line in f if line.startswith(">"))
 
             from datetime import datetime
             self._project.update_active_set(

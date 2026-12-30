@@ -10,7 +10,7 @@ from typing import List
 def generate_search_commands(step, step_dir, input_file, output_name, remote_path,
                              db_base_path) -> List[str]:
     """Generate MMseqs2 search commands."""
-    from .search import MMseqsSearch
+    from .search import MMseqsSearch, hits_fasta_commands
 
     database = step.params.get('database', 'uniref90')
 
@@ -62,11 +62,11 @@ def generate_search_commands(step, step_dir, input_file, output_name, remote_pat
         f"  {step_dir}/results.m8",
         "",
         "# Extract hit sequences",
-        f"mmseqs createseqfiledb {db_path} {step_dir}/resultDB {step_dir}/seqDB",
-        f"mmseqs result2flat {db_path} {db_path} {step_dir}/seqDB {step_dir}/{output_name}.fasta --use-fasta-header",
+        *hits_fasta_commands(db_path, f"{step_dir}/resultDB",
+                             f"{step_dir}/seqDB", f"{step_dir}/{output_name}.fasta"),
         "",
         "# Count hits",
-        f"CONTEXT[hit_count]=$(grep -c '^>' {step_dir}/{output_name}.fasta || echo 0)",
+        f"CONTEXT[hit_count]=$(grep -c '^>' {step_dir}/{output_name}.fasta || true)",
         f"echo \"Found ${{CONTEXT[hit_count]}} hits\"",
         "",
         "# Cleanup",
@@ -136,7 +136,7 @@ def generate_filter_commands(step, step_dir, input_file, remote_path) -> List[st
     return [
         f"cat > {step_dir}/filter.py << 'EOF'\n{script}EOF",
         f"python3 {step_dir}/filter.py",
-        f"CONTEXT[filtered_count]=$(grep -c '^>' {step_dir}/filtered.fasta || echo 0)"
+        f"CONTEXT[filtered_count]=$(grep -c '^>' {step_dir}/filtered.fasta || true)"
     ]
 
 
