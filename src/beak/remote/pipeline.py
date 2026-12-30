@@ -170,30 +170,30 @@ class Pipeline(RemoteJobManager):
         Args:
             size: (min_length, max_length) tuple in amino acids
             motif: Regex pattern that must be present (e.g., "C.{2,4}C" for zinc finger)
-            ref_seq_id: Minimum % identity to reference sequence (requires reference)
-            taxonomic_level: Keep only sequences from this taxonomic group (requires taxonomy step)
-            min_quality: Minimum quality score (e.g., e-value threshold)
-            max_sequences: Keep only top N sequences (by score/length)
+            max_sequences: Keep only the N longest sequences
             deduplicate: Remove 100% identical sequences
-            remove_fragments: Remove sequences with >X% gaps or ambiguous residues
-            **params: Additional filter parameters
+            remove_fragments: Remove sequences with >10% gaps or ambiguous residues
+            ref_seq_id, taxonomic_level, min_quality: Not available yet
         
         Returns:
             self for method chaining
         """
+        unavailable = [name for name, value in {
+            'ref_seq_id': ref_seq_id, 'taxonomic_level': taxonomic_level,
+            'min_quality': min_quality, **params}.items() if value is not None]
+        if unavailable:
+            raise ValueError(
+                f"filter() does not support: {', '.join(unavailable)}")
+
         step = PipelineStep(
             step_type='filter',
             step_name=f"filter_{len(self.steps)}",
             params={
                 'size': size,
                 'motif': motif,
-                'ref_seq_id': ref_seq_id,
-                'taxonomic_level': taxonomic_level,
-                'min_quality': min_quality,
                 'max_sequences': max_sequences,
                 'deduplicate': deduplicate,
                 'remove_fragments': remove_fragments,
-                **params
             }
         )
         self.steps.append(step)
@@ -230,7 +230,7 @@ class Pipeline(RemoteJobManager):
         self.steps.append(step)
         return self
     
-    def embeddings(self, model: str = 'esm2', **params) -> 'Pipeline':
+    def embeddings(self, model: str = 'esm2_t33_650M_UR50D', **params) -> 'Pipeline':
         """Add sequence embedding step"""
         step = PipelineStep(
             step_type='embeddings',

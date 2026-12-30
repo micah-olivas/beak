@@ -1,5 +1,8 @@
 """Unit tests for remote/align.py command builders — pure string builders."""
 
+import os
+import subprocess
+
 import pytest
 
 from beak.remote.align import (
@@ -73,6 +76,46 @@ class TestMafftCmd:
 
 
 class TestMuscleCmd:
+    # Each version rejects the other's options, as the real programs do.
+    FAKE = """#!/bin/bash
+[ "$1" = "-version" ] && { echo "BANNER"; exit 0; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    IN_FLAG) input=$2; shift ;;
+    OUT_FLAG) output=$2; shift ;;
+    -maxiters) shift ;;
+    -verbose) [ "IN_FLAG" = "-align" ] || exit 1 ;;
+    *) echo "Invalid command line option $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+echo aligning; cp "$input" "$output"
+"""
+
+    @pytest.mark.parametrize("banner,in_flag,out_flag", [
+        ("MUSCLE v3.8.1551 by Robert C. Edgar", "-in", "-out"),
+        ("muscle 5.1.linux64 []", "-align", "-output")])
+    def test_runs_with_either_version(self, tmp_path, banner, in_flag, out_flag):
+        fake = tmp_path / "muscle"
+        fake.write_text(self.FAKE.replace("BANNER", banner)
+                        .replace("IN_FLAG", in_flag).replace("OUT_FLAG", out_flag))
+        fake.chmod(0o755)
+        (tmp_path / "in.fasta").write_text(">a\nMK\n")
+
+        def run(**params):
+            cmd = _build_muscle_cmd(
+                tmp_path / "in.fasta", tmp_path / "out.fasta", "fasta",
+                tmp_path / "log", params)
+            return subprocess.run(
+                ["bash", "-c", "set -eo pipefail\n" + cmd], capture_output=True,
+                env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+
+        assert run(maxiters=2).returncode == 0
+        assert (tmp_path / "out.fasta").read_text() == ">a\nMK\n"
+        assert "aligning" in (tmp_path / "log").read_text()
+        # A failure still has to get past `| tee`.
+        assert run(nonsense=1).returncode != 0
+
     def test_basic_invocation(self):
         cmd = _build_muscle_cmd(IN, OUT, 'fasta', LOG, {})
         assert 'muscle' in cmd
